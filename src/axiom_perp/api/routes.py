@@ -1,0 +1,358 @@
+"""HTTP endpoints consumed by the AXIOM PERP front-end."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+
+from ..analysis.engine import SMCEngine
+from ..config import live_trading_allowed
+from ..utils import ms_to_iso, utc_now_ms
+from .schemas import (
+    BacktestPayload,
+    HealthResponse,
+    LiveOrderPayload,
+    OptimizePayload,
+    SettingsPatch,
+    ValidatePayload,
+    WebhookPayload,
+    WebhookResponse,
+)
+from .serializers import dashboard_payload
+
+router = APIRouter(prefix="/api")
+
+
+def _state(request: Request):
+    """Pull the shared runtime state off the app."""
+    return request.app.state.runtime
+
+
+@router.get("/health", response_model=HealthResponse)
+def health(request: Request) -> HealthResponse:
+    """Liveness probe plus the flags the UI needs to render its safety banner."""
+    runtime = _state(request)
+    from .. import __version__
+
+    return HealthResponse(
+        status="ok",
+        version=__version__,
+        live_trading_enabled=live_trading_allowed(runtime.settings),
+        data_source=runtime.data.source,
+        paper_running=runtime.desk.running,
+        updated_at=ms_to_iso(utc_now_ms()),
+    )
+
+
+@router.get("/dashboard")
+def dashboard(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+) -> dict[str, Any]:
+    """Market workbench payload: candles, SMC overlays and the latest signals."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    timeframe = timeframe or runtime.settings.trading.timeframe
+
+    frame = runtime.data.candles(symbol, timeframe, limit=720)
+    if frame is None or frame.empty:
+        raise HTTPException(status_code=503, detail="行情数据不可用，且未启用合成数据回退。")
+
+    engine = SMCEngine(runtime.settings.strategy)
+    analysis = engine.run(frame, symbol, timeframe)
+    ticker = runtime.data.ticker(symbol)
+    forming_bar = runtime.data.forming_bar(symbol, timeframe)
+    payload = dashboard_payload(
+        analysis,
+        source=runtime.data.source,
+        symbol=symbol,
+        timeframe=timeframe,
+        generated_at=ms_to_iso(utc_now_ms()),
+        strategy_config=runtime.settings.strategy,
+        ticker=ticker,
+        forming_bar=forming_bar,
+    )
+    payload["derivatives"] = runtime.coinglass.snapshot(
+        symbol, runtime.settings.execution.exchange
+    )
+    return payload
+
+
+@router.get("/derivatives")
+def derivatives(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    exchange: str = Query(default="", max_length=32),
+) -> dict[str, Any]:
+    """CoinGlass derivatives snapshot: open interest, funding, liquidations.
+
+    Requires ``COINGLASS_API_KEY``; without it the response carries
+    ``available = false`` plus a Chinese reason instead of failing.
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    exchange = exchange or runtime.settings.execution.exchange
+    return runtime.coinglass.snapshot(symbol, exchange)
+
+
+@router.post("/backtest")
+def backtest(request: Request, payload: BacktestPayload) -> dict[str, Any]:
+    """Run the strategy over historical candles and return the full report."""
+    runtime = _state(request)
+    body: dict[str, Any] = {
+        "symbol": payload.symbol,
+        "timeframe": payload.timeframe,
+        "limit": payload.limit,
+    }
+    if payload.config:
+        body["config"] = payload.config
+    try:
+        result = runtime.run_backtest(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return result.to_dict()
+
+
+@router.post("/validate")
+def validate(request: Request, payload: ValidatePayload) -> dict[str, Any]:
+    """Random-control significance check for the current strategy configuration.
+
+    The null hypothesis is "entering at random bars with the same stop/target
+    geometry and the same cost model".  A strategy only earns the label
+    "edge" when its per-trade R beats that null distribution (one-sided
+    p-value below ``alpha`` and above the 95th percentile).
+    """
+    runtime = _state(request)
+    body: dict[str, Any] = {
+        "symbol": payload.symbol,
+        "timeframe": payload.timeframe,
+        "limit": payload.limit,
+        "trials": payload.trials,
+        "seed": payload.seed,
+        "alpha": payload.alpha,
+        "metric": payload.metric,
+    }
+    if payload.config:
+        body["config"] = payload.config
+    try:
+        return runtime.validate_significance(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/optimize")
+def optimize(request: Request, payload: OptimizePayload) -> dict[str, Any]:
+    """Queue a walk-forward optimization run; poll ``/api/optimize/{id}`` for progress."""
+    runtime = _state(request)
+    body: dict[str, Any] = {
+        "symbol": payload.symbol,
+        "timeframe": payload.timeframe,
+        "limit": payload.limit,
+        "trials": payload.trials,
+        "seed": payload.seed,
+        "train_ratio": payload.train_ratio,
+    }
+    result = runtime.start_optimization(body)
+    return result.to_dict()
+
+
+@router.get("/optimize/{run_id}")
+def optimization_status(request: Request, run_id: str) -> dict[str, Any]:
+    """Progress and final report of a queued optimization run."""
+    runtime = _state(request)
+    result = runtime.optimization(run_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="未找到该优化任务。")
+    return result.to_dict()
+
+
+@router.get("/paper")
+def paper_state(request: Request) -> dict[str, Any]:
+    """Current paper-trading snapshot."""
+    runtime = _state(request)
+    return runtime.paper_snapshot()
+
+
+@router.post("/paper/start")
+def paper_start(request: Request) -> dict[str, Any]:
+    """Start the paper trading loop."""
+    runtime = _state(request)
+    runtime.desk.start()
+    return runtime.paper_snapshot()
+
+
+@router.post("/paper/stop")
+def paper_stop(request: Request) -> dict[str, Any]:
+    """Stop the paper trading loop without closing open positions."""
+    runtime = _state(request)
+    runtime.desk.stop()
+    return runtime.paper_snapshot()
+
+
+@router.post("/paper/reset")
+def paper_reset(request: Request) -> dict[str, Any]:
+    """Reset the paper account back to the configured starting equity."""
+    runtime = _state(request)
+    runtime.desk.reset()
+    return runtime.paper_snapshot()
+
+
+@router.get("/settings")
+def read_settings(request: Request) -> dict[str, Any]:
+    """Current settings document."""
+    runtime = _state(request)
+    return runtime.settings.to_dict()
+
+
+@router.put("/settings")
+def write_settings(request: Request, payload: SettingsPatch) -> dict[str, Any]:
+    """Merge a partial settings document and persist it."""
+    runtime = _state(request)
+    patch = payload.to_patch()
+    if not patch:
+        return runtime.settings.to_dict()
+    try:
+        updated = runtime.update_settings(patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"设置校验失败：{exc}") from exc
+    runtime.storage.log_settings(patch)
+    return updated.to_dict()
+
+
+@router.get("/runs")
+def runs(request: Request, limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    """Recent backtest and optimization runs from the local history store."""
+    runtime = _state(request)
+    return {
+        "backtests": runtime.storage.list_backtests(limit=limit),
+        "optimizations": runtime.storage.list_optimizations(limit=limit),
+    }
+
+
+@router.get("/live/status")
+def live_status(request: Request) -> dict[str, Any]:
+    """Whether the live-trading channel is armed (it is off by default)."""
+    runtime = _state(request)
+    return runtime.live.status()
+
+
+@router.post("/live/order")
+def live_order(request: Request, payload: LiveOrderPayload) -> dict[str, Any]:
+    """Place a real order - only reachable when every safety switch is on.
+
+    ``LiveBroker`` requires all of: ``execution.live_trading_enabled`` true,
+    ``AXIOM_ENABLE_LIVE=true`` in the environment, ``execution.mode == "live"``
+    and exchange credentials present.  Missing any one returns 403 with the
+    concrete reason, so the endpoint is safe to expose.
+    """
+    runtime = _state(request)
+    reason = runtime.live.blocking_reason()
+    if reason:
+        raise HTTPException(status_code=403, detail=reason)
+    from ..execution.live import LiveOrderRequest
+
+    order = LiveOrderRequest(
+        symbol=payload.symbol,
+        side=payload.side,
+        quantity=payload.quantity,
+        order_type=payload.order_type,
+        price=payload.price,
+        take_profit=payload.take_profit,
+        stop_loss=payload.stop_loss,
+        reduce_only=payload.reduce_only,
+        strategy=payload.strategy,
+        client_order_id=payload.client_order_id,
+    )
+    result = runtime.live.place_order(order)
+    runtime.storage.audit("live_order", str(result.to_dict()), utc_now_ms())
+    return result.to_dict()
+
+
+@router.post("/tv/webhook", response_model=WebhookResponse)
+async def tradingview_webhook(request: Request) -> WebhookResponse:
+    """Receive a TradingView alert and record it as an internal signal event.
+
+    Hard constraints imposed by TradingView (see
+    https://www.tradingview.com/support/solutions/43000529348-how-to-configure-webhook-alerts/):
+    the request must complete within **three seconds**, custom headers and
+    request signatures are **not** supported, only POST is used, and alerts
+    are re-delivered up to three times (5 s apart) on 5xx responses.  The
+    handler therefore never touches an exchange synchronously - it parses,
+    de-duplicates and returns.
+    """
+    runtime = _state(request)
+    expected = os.getenv("AXIOM_TV_WEBHOOK_SECRET", "").strip()
+    received_at = utc_now_ms()
+
+    allowed = [ip.strip() for ip in (os.getenv("AXIOM_TV_ALLOWED_IPS") or "").split(",") if ip.strip()]
+    if allowed:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        client_ip = forwarded or (request.client.host if request.client else "")
+        if client_ip not in allowed:
+            runtime.storage.audit("tv_webhook_blocked", f"ip={client_ip}", received_at)
+            raise HTTPException(status_code=403, detail="来源 IP 不在白名单内。")
+
+    raw = (await request.body()).decode("utf-8", errors="replace")
+    payload = WebhookPayload.from_text(raw)
+
+    if expected and payload.secret != expected:
+        runtime.storage.audit("tv_webhook_rejected", "密钥不匹配", received_at)
+        raise HTTPException(status_code=401, detail="Webhook 密钥校验失败。")
+
+    if not runtime.allow_webhook(received_at):
+        runtime.storage.audit("tv_webhook_ratelimited", "超过 15 条/3 分钟", received_at)
+        raise HTTPException(status_code=429, detail="告警频率超过 15 条/3 分钟，已限流。")
+
+    event_key = payload.event_key()
+    if runtime.seen_webhook(event_key, received_at):
+        return WebhookResponse(
+            status="ok",
+            received_at=ms_to_iso(received_at),
+            signal_id=None,
+            accepted=False,
+            detail="重复告警已忽略（幂等去重）。",
+        )
+
+    event: dict[str, Any] = {
+        "id": f"tv-{received_at}-{len(runtime.webhook_events) + 1}",
+        "received_at": ms_to_iso(received_at),
+        "symbol": payload.symbol or runtime.settings.trading.default_symbol,
+        "timeframe": payload.timeframe or runtime.settings.trading.timeframe,
+        "side": payload.side,
+        "price": payload.price,
+        "strategy": payload.strategy,
+        "confidence": payload.confidence,
+        "message": payload.message,
+        "key": event_key,
+    }
+    runtime.webhook_events.append(event)
+    del runtime.webhook_events[:-200]
+    runtime.storage.audit("tv_webhook", str(event), received_at)
+
+    return WebhookResponse(
+        status="ok",
+        received_at=ms_to_iso(received_at),
+        signal_id=event["id"],
+        accepted=True,
+        detail="已记录 TradingView 告警。",
+    )
+
+
+@router.websocket("/ws/paper")
+async def paper_stream(websocket: WebSocket) -> None:
+    """Push paper-trading snapshots to subscribed clients."""
+    runtime = websocket.app.state.runtime
+    await websocket.accept()
+    interval = 1.5
+    try:
+        while True:
+            await websocket.send_json(runtime.paper_snapshot())
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+    except Exception:  # pragma: no cover - the socket simply closes
+        return

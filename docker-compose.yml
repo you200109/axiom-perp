@@ -1,0 +1,25 @@
+services:
+  axiom:
+    build: .
+    image: axiom-perp:0.1.0
+    container_name: axiom
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AXIOM_HOST: 0.0.0.0
+      AXIOM_PORT: 8000
+      AXIOM_LOG_LEVEL: info
+      AXIOM_ENABLE_LIVE: "false"
+      AXIOM_TESTNET: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./var:/app/var
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -1,0 +1,121 @@
+import type {
+  AppSettings,
+  BacktestResult,
+  DashboardData,
+  Health,
+  OptimizerResult,
+  PaperState,
+} from './types';
+
+const API_BASE = '/api';
+
+const ERROR_TRANSLATIONS: Array<[RegExp, string]> = [
+  [/mode must be one of/i, '执行模式仅支持模拟（paper）或实盘（live）'],
+  [/starting_equity must be positive/i, '模拟初始权益必须大于 0'],
+  [/risk_per_trade_pct must be in/i, '单笔风险比例必须在 0 到 100 之间'],
+  [/max_leverage must be within/i, '最大杠杆必须在 1 到 125 之间'],
+  [/min_confidence must be within/i, '最低信号置信度必须在 0 到 100 之间'],
+  [/swing_length must be >= 1/i, '摆动确认长度必须大于等于 1'],
+  [/exchange must be one of/i, '目标交易所仅支持 Gate.io、Binance USDⓈ-M 或 Bybit'],
+  [/provider must be one of/i, '首选数据提供方不在支持范围内'],
+  [/ote_start must be less than ote_end/i, '黄金回撤区起点必须小于终点'],
+];
+
+function translateErrorMessage(message: string): string {
+  for (const [pattern, replacement] of ERROR_TRANSLATIONS) {
+    if (pattern.test(message)) return replacement;
+  }
+  return message;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ApiError('无法连接后端服务，请确认 API 已在 8000 端口启动。', 0);
+  }
+
+  if (!response.ok) {
+    let message = `请求失败（HTTP ${response.status}）`;
+    try {
+      const payload = (await response.json()) as {
+        detail?: string | Array<{ msg?: string }>;
+        message?: string;
+      };
+      if (typeof payload.detail === 'string') {
+        message = payload.detail;
+      } else if (Array.isArray(payload.detail)) {
+        message = payload.detail.map((item) => item.msg).filter(Boolean).join('；') || message;
+      } else if (payload.message) {
+        message = payload.message;
+      }
+    } catch {
+      // Keep the status-based message when the response is not JSON.
+    }
+    throw new ApiError(translateErrorMessage(message), response.status);
+  }
+
+  return (await response.json()) as T;
+}
+
+export const api = {
+  health: () => request<Health>('/health'),
+
+  dashboard: (symbol: string, timeframe: string) =>
+    request<DashboardData>(
+      `/dashboard?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
+    ),
+
+  backtest: (payload: {
+    symbol: string;
+    timeframe: string;
+    limit: number;
+    config?: Record<string, unknown>;
+  }) =>
+    request<BacktestResult>('/backtest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  optimize: (payload: {
+    symbol: string;
+    timeframe: string;
+    limit: number;
+    trials: number;
+  }) =>
+    request<OptimizerResult>('/optimize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  optimizationStatus: (id: string) => request<OptimizerResult>(`/optimize/${encodeURIComponent(id)}`),
+
+  paper: () => request<PaperState>('/paper'),
+  paperStart: () => request<PaperState>('/paper/start', { method: 'POST' }),
+  paperStop: () => request<PaperState>('/paper/stop', { method: 'POST' }),
+  paperReset: () => request<PaperState>('/paper/reset', { method: 'POST' }),
+
+  settings: () => request<AppSettings>('/settings'),
+  saveSettings: (settings: AppSettings) =>
+    request<AppSettings>('/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+};

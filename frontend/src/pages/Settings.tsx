@@ -1,0 +1,633 @@
+import { useEffect, useState } from 'react';
+import {
+  Bot,
+  Check,
+  Clipboard,
+  Code2,
+  Database,
+  ExternalLink,
+  Save,
+  Server,
+  Settings2,
+  ShieldAlert,
+  SlidersHorizontal,
+  Webhook,
+} from 'lucide-react';
+import { api } from '../api';
+import { errorMessage } from '../format';
+import type { AppSettings } from '../types';
+import {
+  Badge,
+  Button,
+  Card,
+  ErrorPanel,
+  PanelHeader,
+  SkeletonBlock,
+  Toggle,
+} from '../components/Ui';
+
+interface SettingsProps {
+  onSaved: (settings: AppSettings) => void;
+}
+
+function NumberInput({
+  label,
+  value,
+  onChange,
+  min,
+  max,
+  step,
+  hint,
+  suffix,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+  hint?: string;
+  suffix?: string;
+}) {
+  const [raw, setRaw] = useState(() => (Number.isFinite(value) ? String(value) : ''));
+
+  useEffect(() => {
+    if (!Number.isFinite(value)) return;
+    const parsed = raw.trim() === '' ? NaN : Number(raw);
+    if (!Number.isFinite(parsed) || parsed !== value) setRaw(String(value));
+    // Keep user-typed invalid text until the parent supplies a different valid value.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  return (
+    <label className="form-field">
+      <span>{label}</span>
+      <div className="input-wrap">
+        <input
+          type="number"
+          value={raw}
+          min={min}
+          max={max}
+          step={step ?? 0.01}
+          onChange={(event) => {
+            const nextRaw = event.target.value;
+            setRaw(nextRaw);
+            onChange(nextRaw.trim() === '' ? NaN : Number(nextRaw));
+          }}
+        />
+        {suffix && <i>{suffix}</i>}
+      </div>
+      {hint && <small>{hint}</small>}
+    </label>
+  );
+}
+
+function validateSettings(draft: AppSettings): string[] {
+  const errors: string[] = [];
+  const finite = (value: number, label: string): value is number => {
+    if (!Number.isFinite(value)) {
+      errors.push(`${label}必须是有效数字`);
+      return false;
+    }
+    return true;
+  };
+  const range = (value: number, min: number, max: number, label: string, integer = false) => {
+    if (!finite(value, label)) return;
+    if (integer && !Number.isInteger(value)) {
+      errors.push(`${label}必须是整数`);
+      return;
+    }
+    if (value < min || value > max) errors.push(`${label}必须在 ${min} 到 ${max} 之间`);
+  };
+
+  const { trading, strategy, execution, data } = draft;
+  if (trading.symbols.length === 0) errors.push('交易标的列表不能为空');
+  if (!trading.symbols.includes(trading.default_symbol)) errors.push('默认标的必须包含在交易标的列表中');
+  if (!['5m', '15m', '1h', '4h'].includes(trading.timeframe)) errors.push('默认周期不在支持范围内');
+  range(trading.risk_per_trade_pct, 0.01, 100, '单笔风险比例');
+  range(trading.max_leverage, 1, 125, '最大杠杆');
+  range(trading.max_drawdown_pct, 1, 90, '最大回撤上限');
+  range(trading.daily_loss_limit_pct, 0.5, 20, '单日亏损上限');
+  range(trading.max_open_positions, 1, 20, '最大同时持仓', true);
+
+  range(strategy.min_confidence, 0, 100, '最低信号置信度');
+  range(strategy.min_rr, 0.5, 10, '最低盈亏比');
+  range(strategy.swing_length, 1, 50, '摆动左右确认长度', true);
+  range(strategy.equal_level_tolerance_atr, 0.01, 1, '等高低容差');
+  range(strategy.order_block_lookback, 5, 200, '订单块回看长度', true);
+  range(strategy.ote_start, 0.1, 0.95, '黄金回撤区起点');
+  range(strategy.ote_end, 0.1, 0.99, '黄金回撤区终点');
+  if (
+    Number.isFinite(strategy.ote_start)
+    && Number.isFinite(strategy.ote_end)
+    && strategy.ote_start >= strategy.ote_end
+  ) {
+    errors.push('黄金回撤区起点必须小于终点');
+  }
+
+  if (!['paper', 'live'].includes(execution.mode)) errors.push('执行模式只能是模拟交易或实盘交易');
+  if (!['gate', 'binanceusdm', 'bybit'].includes(execution.exchange)) {
+    errors.push('目标交易所只支持 Gate.io、Binance USDⓈ-M 或 Bybit');
+  }
+  if (finite(execution.starting_equity, '模拟初始权益') && execution.starting_equity <= 0) {
+    errors.push('模拟初始权益必须大于 0');
+  }
+  range(execution.fee_bps, 0, 100, '手续费（单边）');
+  range(execution.slippage_bps, 0, 200, '滑点（单边）');
+  range(execution.funding_rate_bps, -100, 100, '资金费率（每周期）');
+
+  if (!['auto', 'gate', 'binance', 'bybit', 'synthetic'].includes(data.provider)) {
+    errors.push('首选数据提供方不在支持范围内');
+  }
+  return errors;
+}
+
+export function Settings({ onSaved }: SettingsProps) {
+  const [saved, setSaved] = useState<AppSettings | null>(null);
+  const [draft, setDraft] = useState<AppSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const load = () => {
+    setLoading(true);
+    setError(null);
+    api
+      .settings()
+      .then((settings) => {
+        setSaved(settings);
+        setDraft(structuredClone(settings));
+      })
+      .catch((reason: unknown) => setError(errorMessage(reason)))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(load, []);
+
+  const mutateTrading = <K extends keyof AppSettings['trading']>(
+    key: K,
+    value: AppSettings['trading'][K],
+  ) => setDraft((current) => (current ? { ...current, trading: { ...current.trading, [key]: value } } : current));
+
+  const mutateStrategy = <K extends keyof AppSettings['strategy']>(
+    key: K,
+    value: AppSettings['strategy'][K],
+  ) => setDraft((current) => (current ? { ...current, strategy: { ...current.strategy, [key]: value } } : current));
+
+  const mutateExecution = <K extends keyof AppSettings['execution']>(
+    key: K,
+    value: AppSettings['execution'][K],
+  ) => setDraft((current) => (current ? { ...current, execution: { ...current.execution, [key]: value } } : current));
+
+  const mutateData = <K extends keyof AppSettings['data']>(
+    key: K,
+    value: AppSettings['data'][K],
+  ) => setDraft((current) => (current ? { ...current, data: { ...current.data, [key]: value } } : current));
+
+  const dirty = saved != null && draft != null && JSON.stringify(saved) !== JSON.stringify(draft);
+
+  const save = () => {
+    if (!draft) return;
+    const validationErrors = validateSettings(draft);
+    if (validationErrors.length > 0) {
+      setMessage(null);
+      setError(`设置校验失败：${validationErrors.join('；')}。请修正后再保存。`);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    api
+      .saveSettings(draft)
+      .then((next) => {
+        setSaved(next);
+        setDraft(structuredClone(next));
+        onSaved(next);
+        setMessage('设置已保存并立即生效。');
+        window.setTimeout(() => setMessage(null), 3500);
+      })
+      .catch((reason: unknown) => setError(errorMessage(reason)))
+      .finally(() => setSaving(false));
+  };
+
+  const webhookUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/api/tv/webhook` : '/api/tv/webhook';
+
+  const copyWebhook = async () => {
+    try {
+      await navigator.clipboard.writeText(webhookUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('复制失败，请手动选择并复制 Webhook 地址。');
+    }
+  };
+
+  if (error && !draft) {
+    return (
+      <div className="page">
+        <ErrorPanel message={error} onRetry={load} title="系统设置加载失败" />
+      </div>
+    );
+  }
+
+  if (!draft || loading) {
+    return (
+      <div className="page">
+        <div className="page-heading">
+          <div>
+            <div className="eyebrow">系统配置</div>
+            <h1>系统设置</h1>
+            <p>正在加载交易、策略、执行与数据源配置。</p>
+          </div>
+        </div>
+        <SkeletonBlock height={320} />
+        <SkeletonBlock height={320} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="page settings-page">
+      <div className="page-heading">
+        <div>
+          <div className="eyebrow">系统配置</div>
+          <h1>系统设置</h1>
+          <p>配置交易约束、结构策略参数、执行成本模型与数据源行为</p>
+        </div>
+        <div className="heading-actions">
+          {dirty && <Badge tone="warning" dot>有未保存更改</Badge>}
+          <Button variant="primary" onClick={save} loading={saving} disabled={!dirty}>
+            <Save size={15} />
+            {saving ? '正在保存…' : '保存并应用'}
+          </Button>
+        </div>
+      </div>
+
+      {message && (
+        <div className="success-banner" role="status">
+          <Check size={16} />
+          {message}
+        </div>
+      )}
+
+      {error && (
+        <div className="inline-warning error">
+          <ShieldAlert size={15} />
+          {error}
+        </div>
+      )}
+
+      <div className="settings-grid">
+        <Card>
+          <PanelHeader
+            eyebrow="交易与风控"
+            title="交易与风险"
+            subtitle="这些约束会同时作用于回测、优化与模拟引擎"
+            actions={<span className="section-icon"><ShieldAlert size={17} /></span>}
+          />
+          <div className="form-grid two">
+            <label className="form-field span-2">
+              <span>默认标的</span>
+              <select
+                value={draft.trading.default_symbol}
+                onChange={(event) => mutateTrading('default_symbol', event.target.value)}
+              >
+                {draft.trading.symbols.map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </select>
+              <small>工作台与回测页面的初始合约标的。</small>
+            </label>
+            <label className="form-field">
+              <span>默认周期</span>
+              <select
+                value={draft.trading.timeframe}
+                onChange={(event) => mutateTrading('timeframe', event.target.value)}
+              >
+                {['5m', '15m', '1h', '4h'].map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </select>
+            </label>
+            <NumberInput
+              label="单笔风险比例"
+              value={draft.trading.risk_per_trade_pct}
+              onChange={(value) => mutateTrading('risk_per_trade_pct', value)}
+              min={0.01}
+              max={100}
+              step={0.05}
+              suffix="%"
+              hint="按止损距离与账户权益计算仓位。"
+            />
+            <NumberInput
+              label="最大杠杆"
+              value={draft.trading.max_leverage}
+              onChange={(value) => mutateTrading('max_leverage', value)}
+              min={1}
+              max={125}
+              step={1}
+              suffix="x"
+            />
+            <NumberInput
+              label="最大回撤上限"
+              value={draft.trading.max_drawdown_pct}
+              onChange={(value) => mutateTrading('max_drawdown_pct', value)}
+              min={1}
+              max={90}
+              step={1}
+              suffix="%"
+            />
+            <NumberInput
+              label="单日亏损上限"
+              value={draft.trading.daily_loss_limit_pct}
+              onChange={(value) => mutateTrading('daily_loss_limit_pct', value)}
+              min={0.5}
+              max={20}
+              step={0.5}
+              suffix="%"
+            />
+            <NumberInput
+              label="最大同时持仓"
+              value={draft.trading.max_open_positions}
+              onChange={(value) => mutateTrading('max_open_positions', Math.round(value))}
+              min={1}
+              max={20}
+              step={1}
+              suffix="个"
+            />
+          </div>
+        </Card>
+
+        <Card>
+          <PanelHeader
+            eyebrow="SMC 策略"
+            title="结构策略参数"
+            subtitle="控制信号质量、摆动确认与黄金回撤区间"
+            actions={<span className="section-icon"><SlidersHorizontal size={17} /></span>}
+          />
+          <div className="form-grid two">
+            <NumberInput
+              label="最低信号置信度"
+              value={draft.strategy.min_confidence}
+              onChange={(value) => mutateStrategy('min_confidence', value)}
+              min={0}
+              max={100}
+              step={1}
+              suffix="分"
+              hint="低于该分数的共振信号将被过滤。"
+            />
+            <NumberInput
+              label="最低盈亏比"
+              value={draft.strategy.min_rr}
+              onChange={(value) => mutateStrategy('min_rr', value)}
+              min={0.5}
+              max={10}
+              step={0.1}
+              suffix="R"
+              hint="按入场、止损与止盈距离计算。"
+            />
+            <NumberInput
+              label="摆动左右确认长度"
+              value={draft.strategy.swing_length}
+              onChange={(value) => mutateStrategy('swing_length', Math.round(value))}
+              min={1}
+              max={50}
+              step={1}
+              suffix="根"
+              hint="越大结构越稳定，信号越少。"
+            />
+            <NumberInput
+              label="等高低容差"
+              value={draft.strategy.equal_level_tolerance_atr}
+              onChange={(value) => mutateStrategy('equal_level_tolerance_atr', value)}
+              min={0.01}
+              max={1}
+              step={0.01}
+              suffix="ATR"
+            />
+            <NumberInput
+              label="订单块回看长度"
+              value={draft.strategy.order_block_lookback}
+              onChange={(value) => mutateStrategy('order_block_lookback', Math.round(value))}
+              min={5}
+              max={200}
+              step={1}
+              suffix="根"
+            />
+            <div className="form-field">
+              <span>黄金回撤区（OTE）</span>
+              <div className="range-inputs">
+                <div className="input-wrap">
+                  <input
+                    type="number"
+                    aria-label="黄金回撤区起点"
+                    value={draft.strategy.ote_start}
+                    min={0.1}
+                    max={0.95}
+                    step={0.005}
+                    onChange={(event) => mutateStrategy('ote_start', Number(event.target.value))}
+                  />
+                </div>
+                <span>至</span>
+                <div className="input-wrap">
+                  <input
+                    type="number"
+                    aria-label="黄金回撤区终点"
+                    value={draft.strategy.ote_end}
+                    min={0.1}
+                    max={0.99}
+                    step={0.005}
+                    onChange={(event) => mutateStrategy('ote_end', Number(event.target.value))}
+                  />
+                </div>
+              </div>
+              <small>标准黄金回撤区为 0.618 – 0.790 的结构回撤。</small>
+            </div>
+          </div>
+        </Card>
+
+        <Card>
+          <PanelHeader
+            eyebrow="执行模型"
+            title="执行与成本"
+            subtitle="回测与模拟撮合统一使用的成交成本假设"
+            actions={<span className="section-icon"><Settings2 size={17} /></span>}
+          />
+          <div className="form-grid two">
+            <label className="form-field">
+              <span>执行模式</span>
+              <select
+                value={draft.execution.mode}
+                onChange={(event) => mutateExecution('mode', event.target.value)}
+              >
+                <option value="paper">模拟交易</option>
+                <option value="live">实盘交易（需显式启用）</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>目标交易所</span>
+              <select
+                value={draft.execution.exchange}
+                onChange={(event) => mutateExecution('exchange', event.target.value)}
+              >
+                <option value="gate">Gate.io 永续</option>
+                <option value="binanceusdm">Binance USDⓈ-M</option>
+                <option value="bybit">Bybit 线性永续</option>
+              </select>
+            </label>
+            <NumberInput
+              label="模拟初始权益"
+              value={draft.execution.starting_equity}
+              onChange={(value) => mutateExecution('starting_equity', value)}
+              min={100}
+              max={100000000}
+              step={100}
+              suffix="USDT"
+            />
+            <NumberInput
+              label="手续费（单边）"
+              value={draft.execution.fee_bps}
+              onChange={(value) => mutateExecution('fee_bps', value)}
+              min={0}
+              max={100}
+              step={0.5}
+              suffix="基点"
+            />
+            <NumberInput
+              label="滑点（单边）"
+              value={draft.execution.slippage_bps}
+              onChange={(value) => mutateExecution('slippage_bps', value)}
+              min={0}
+              max={200}
+              step={0.5}
+              suffix="基点"
+            />
+            <NumberInput
+              label="资金费率（每周期）"
+              value={draft.execution.funding_rate_bps}
+              onChange={(value) => mutateExecution('funding_rate_bps', value)}
+              min={-100}
+              max={100}
+              step={0.1}
+              suffix="基点"
+            />
+            <div className="span-2">
+              <Toggle
+                checked={draft.execution.live_trading_enabled}
+                onChange={(value) => mutateExecution('live_trading_enabled', value)}
+                label="启用实盘交易开关"
+                description="默认强制关闭。即使开启，后端仍要求 API 密钥、独立实盘模式和二次确认，模拟与回测不会向交易所发单。"
+              />
+            </div>
+          </div>
+        </Card>
+
+        <Card>
+          <PanelHeader
+            eyebrow="行情数据"
+            title="行情数据源"
+            subtitle="公共行情无需 API Key；网络不可用时控制降级行为"
+            actions={<span className="section-icon"><Database size={17} /></span>}
+          />
+          <div className="form-grid two">
+            <label className="form-field">
+              <span>首选数据提供方</span>
+              <select
+                value={draft.data.provider}
+                onChange={(event) => mutateData('provider', event.target.value)}
+              >
+                <option value="auto">自动（按可用性探测）</option>
+                <option value="gate">Gate.io 公共永续</option>
+                <option value="binance">Binance 公共永续</option>
+                <option value="bybit">Bybit 公共永续</option>
+                <option value="synthetic">离线合成行情</option>
+              </select>
+              <small>优先通过交易所公共 REST 拉取真实永续合约 K 线。</small>
+            </label>
+            <div className="span-2">
+              <Toggle
+                checked={draft.data.fallback_synthetic}
+                onChange={(value) => mutateData('fallback_synthetic', value)}
+                label="允许离线合成行情降级"
+                description="开启后，外部行情请求失败时会生成可复现的合成 K 线并明确标注“合成数据”；关闭则直接报告行情错误。"
+              />
+            </div>
+          </div>
+          <div className="data-source-note">
+            <Server size={15} />
+            <p>
+              研究结论应来自真实市场数据。合成行情只用于离线演示与流程测试，不应作为参数选择或策略上线的依据。
+            </p>
+          </div>
+        </Card>
+
+        <Card className="webhook-card span-2">
+          <PanelHeader
+            eyebrow="TradingView 告警桥"
+            title="TradingView 告警接入"
+            subtitle="将 TradingView Pine Script 的结构事件或指标告警推送到本系统"
+            actions={<span className="section-icon"><Webhook size={17} /></span>}
+          />
+          <div className="webhook-layout">
+            <div>
+              <label className="form-field">
+                <span>Webhook 接收地址</span>
+                <div className="copy-input">
+                  <code>{webhookUrl}</code>
+                  <Button size="sm" onClick={copyWebhook}>
+                    {copied ? <Check size={13} /> : <Clipboard size={13} />}
+                    {copied ? '已复制' : '复制'}
+                  </Button>
+                </div>
+              </label>
+              <div className="webhook-note">
+                <Bot size={15} />
+                <p>
+                  若通过 Vite 开发服务器访问，请粘贴后端实际地址（默认
+                  <code>http://127.0.0.1:8000/api/tv/webhook</code>）。生产环境应由反向代理统一暴露 HTTPS。
+                </p>
+              </div>
+            </div>
+            <div className="code-card">
+              <div className="code-card-head">
+                <span><Code2 size={14} /> alertmessage JSON 模板</span>
+                <a href="https://www.tradingview.com/support/solutions/43000529348-about-webhooks/" target="_blank" rel="noreferrer">
+                  TradingView 文档 <ExternalLink size={11} />
+                </a>
+              </div>
+              <pre>{`{
+  "symbol": "{{ticker}}",
+  "timeframe": "{{interval}}",
+  "event": "BOS",
+  "side": "long",
+  "price": {{close}},
+  "time": "{{timenow}}",
+  "secret": "YOUR_WEBHOOK_SECRET"
+}`}</pre>
+            </div>
+          </div>
+          <ol className="webhook-steps">
+            <li><span>1</span>在 TradingView 图表创建 Pine Script 告警，条件选择结构突破、FVG 或自定义指标事件。</li>
+            <li><span>2</span>在告警通知中启用 Webhook URL，并粘贴上方地址；TradingView 要求公网 HTTPS 地址。</li>
+            <li><span>3</span>将上述 JSON 模板填入告警消息，按事件类型修改 <code>event</code> 与 <code>side</code>。</li>
+            <li><span>4</span>在服务端环境变量 <code>WEBHOOK_SECRET</code> 中配置共享密钥，系统校验后才会记录事件。</li>
+          </ol>
+        </Card>
+      </div>
+
+      <div className="settings-footer">
+        <div>
+          <Badge tone="info">AXIOM PERP</Badge>
+          <span>配置变更会先在前端完整校验，再由后端模型校验并持久化；非法值会被拒绝并提示具体原因。</span>
+        </div>
+        <Button variant="primary" onClick={save} loading={saving} disabled={!dirty}>
+          <Save size={15} />
+          {saving ? '正在保存…' : '保存并应用'}
+        </Button>
+      </div>
+    </div>
+  );
+}

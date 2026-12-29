@@ -1,0 +1,518 @@
+//@version=6
+indicator("AXIOM PERP · SMC / PB / IFVG / OTE 告警", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=500, dynamic_requests=true)
+
+// =============================================================================
+// 契约：src/axiom_perp/api/schemas.py::WebhookPayload
+//   secret, symbol, timeframe, side, price, strategy, confidence, message
+//   symbol=ticker（BTCUSDT） / timeframe=后端字符串（15m） / side=buy|sell
+//   strategy=pb|ifvg|smc|ote / confidence=0..99 / price=按 mintick 量化
+// 仅使用 alert() + alert.freq_once_per_bar_close（支持动态 JSON 与自定义 Webhook）；
+// 所有状态只在 barstate.isconfirmed 更新，高周期采用 lookahead_off，无未来函数。
+// =============================================================================
+
+// ── 1. Webhook 契约 ─────────────────────────────────────────────────────────
+grpApi = "1. Webhook 契约"
+secretInput = input.string("", "Webhook 密钥", tooltip = "必须与后端 AXIOM_TV_WEBHOOK_SECRET 完全一致", group = grpApi)
+symbolOverride = input.string("", "交易对覆盖", tooltip = "留空自动取图表 ticker（如 BTCUSDT）", group = grpApi)
+minConfidence = input.float(68.0, "最小置信度", minval = 0.0, maxval = 100.0, step = 1.0, tooltip = "对齐 strategy.min_confidence=68", group = grpApi)
+minRR = input.float(1.8, "最小盈亏比 RR", minval = 0.1, step = 0.1, tooltip = "对齐 strategy.min_rr=1.8", group = grpApi)
+targetRR = input.float(2.5, "目标盈亏比 RR", minval = 0.1, step = 0.1, tooltip = "对齐 strategy.target_rr=2.5", group = grpApi)
+maxRiskAtr = input.float(0.0, "单笔最大风险 (ATR，0=关闭)", minval = 0.0, step = 0.1, group = grpApi)
+
+// ── 2. 结构与区域参数 ───────────────────────────────────────────────────────
+grpStrat = "2. SMC 策略参数"
+swingLen = input.int(3, "摆动确认长度", minval = 1, maxval = 20, tooltip = "对齐 strategy.swing_length=3；摆动在第 N 根确认后使用", group = grpStrat)
+equalTolAtr = input.float(0.15, "等水平聚类容差 (ATR)", minval = 0.0, step = 0.05, group = grpStrat)
+obLookback = input.int(12, "订单块回溯 K 线", minval = 1, maxval = 50, group = grpStrat)
+stopBufferAtr = input.float(0.18, "止损缓冲 (ATR)", minval = 0.0, step = 0.02, group = grpStrat)
+sweepLookback = input.int(6, "扫流动性回看 K 线", minval = 1, maxval = 30, group = grpStrat)
+cooldownBars = input.int(6, "同策略同方向冷却 K 线", minval = 0, maxval = 100, group = grpStrat)
+oteStart = input.float(0.618, "OTE 起点", minval = 0.1, maxval = 0.99, group = grpStrat)
+oteEnd = input.float(0.79, "OTE 终点", minval = 0.1, maxval = 0.99, group = grpStrat)
+oteMaxAge = input.int(72, "OTE 最大存续 K 线", minval = 1, maxval = 500, group = grpStrat)
+
+// ── 3. FVG / IFVG 过滤与启停 ────────────────────────────────────────────────
+grpFilter = "3. FVG 过滤与策略开关"
+minFvgAtr = input.float(0.0, "FVG 最小缺口 (ATR，0=不过滤)", minval = 0.0, step = 0.1, group = grpFilter)
+minFvgVol = input.float(0.0, "FVG 最小量比 (0=不过滤)", minval = 0.0, step = 0.05, group = grpFilter)
+volConfirm = input.float(1.15, "成交量确认阈值", minval = 0.5, step = 0.05, group = grpFilter)
+useHtfFilter = input.bool(false, "启用高周期趋势过滤", group = grpFilter)
+htfBiasTf = input.timeframe("1h", "高周期过滤时间框架", options = ["15m", "1h", "4h", "1d"], group = grpFilter)
+enableSmc = input.bool(true, "SMC 扫流动性反转", group = grpFilter)
+enableIfvg = input.bool(true, "IFVG 反向缺口回踩", group = grpFilter)
+enableOte = input.bool(true, "OTE 0.618-0.79 回调", group = grpFilter)
+enablePb = input.bool(true, "PB 回踩突破", group = grpFilter)
+
+grpStyle = "4. 图表样式"
+colFvg = input.color(color.new(color.aqua, 82), "FVG / IFVG", group = grpStyle)
+colOb = input.color(color.new(color.orange, 80), "订单块 OB", group = grpStyle)
+colLiq = input.color(color.new(color.yellow, 20), "流动性池", group = grpStyle)
+colOte = input.color(color.new(color.purple, 84), "OTE 区域", group = grpStyle)
+
+// ── 工具函数 ─────────────────────────────────────────────────────────────────
+jsonEscape(string txt) =>
+    string out = str.replace_all(txt, "\\", "\\\\")
+    out := str.replace_all(out, "\"", "\\\"")
+    out := str.replace_all(out, "\n", "\\n")
+    out := str.replace_all(out, "\r", "\\r")
+    out
+
+// 按交易品种最小变动价位量化，保证 event_key() 中的 price 稳定、避免同 K 线重复
+priceText(float value) =>
+    float tick = syminfo.mintick > 0.0 ? syminfo.mintick : 0.01
+    float snapped = math.round(value / tick) * tick
+    string fmt = tick >= 1.0 ? "#" : tick >= 0.1 ? "#.#" : tick >= 0.01 ? "#.##" : tick >= 0.001 ? "#.###" : "#.####"
+    str.tostring(snapped, fmt)
+
+// 将图表周期映射为后端 timeframe 字符串：15m / 1h / 4h / 1d
+tfText() =>
+    int secs = timeframe.in_seconds()
+    string out = "15m"
+    if secs > 0 and secs < 60
+        out := str.tostring(int(secs)) + "m"
+    else if secs >= 60 and secs < 3600
+        out := str.tostring(int(secs / 60)) + "m"
+    else if secs >= 3600 and secs < 86400
+        out := str.tostring(int(secs / 3600)) + "h"
+    else if secs >= 86400 and secs < 604800
+        out := str.tostring(int(secs / 86400)) + "d"
+    else if secs >= 604800
+        out := str.tostring(int(secs / 604800)) + "w"
+    out
+
+string cleanSym = str.upper(str.replace_all(str.replace_all(symbolOverride != "" ? symbolOverride : syminfo.ticker, "/", ""), ":", ""))
+string chartTf = tfText()
+
+// CONFIDENCE_WEIGHTS 与 STRATEGY_BASE_CONFIDENCE 对齐 engine.py:22-40
+scoreConf(float base, bool sweep, bool choch, bool bos, bool ob, bool fvg, bool ote, bool trend, bool vol) =>
+    float conf = base
+    if sweep
+        conf += 20.0
+    if choch
+        conf += 20.0
+    if bos
+        conf += 12.0
+    if ob
+        conf += 14.0
+    if fvg
+        conf += 12.0
+    if ote
+        conf += 12.0
+    if trend
+        conf += 10.0
+    if vol
+        conf += 6.0
+    math.min(99.0, math.max(0.0, conf))
+
+emitSignal(int side, float entry, float stop, float conf, string strat, string msg) =>
+    string sideText = side == 1 ? "buy" : "sell"
+    string payload = "{\"secret\":\"" + jsonEscape(secretInput) + "\",\"symbol\":\"" + jsonEscape(cleanSym) + "\",\"timeframe\":\"" + chartTf + "\",\"side\":\"" + sideText + "\",\"price\":" + priceText(entry) + ",\"strategy\":\"" + strat + "\",\"confidence\":" + str.tostring(math.round(conf * 10.0) / 10.0, "#.0") + ",\"message\":\"" + jsonEscape(msg) + "\"}"
+    alert(payload, alert.freq_once_per_bar_close)
+    label.new(bar_index, side == 1 ? low : high, text = strat + " " + sideText, style = (side == 1 ? label.style_label_up : label.style_label_down), color = (side == 1 ? color.new(color.lime, 10) : color.new(color.red, 10)), textcolor = color.white, size = size.small)
+    line.new(bar_index, entry, bar_index + 12, stop, color = color.new(color.gray, 30), style = line.style_dashed, width = 1)
+
+// 高周期趋势：request.security 显式 lookahead_off，表达式取已收盘的 [1] 避免实时未来波动
+bool htfUp = request.security(syminfo.tickerid, htfBiasTf, close[1] > ta.ema(close, 55)[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+// ── 因果状态（仅在已确认 K 线更新）──────────────────────────────────────────
+var array<float> fvgTop = array.new<float>()
+var array<float> fvgBottom = array.new<float>()
+var array<int> fvgOrigSide = array.new<int>()
+var array<int> fvgBar = array.new<int>()
+var array<bool> fvgFilled = array.new<bool>()
+var array<bool> fvgInvalid = array.new<bool>()
+var array<bool> fvgInverted = array.new<bool>()
+var array<int> fvgSigBar = array.new<int>()
+
+var array<float> obTop = array.new<float>()
+var array<float> obBottom = array.new<float>()
+var array<int> obSide = array.new<int>()
+var array<int> obBar = array.new<int>()
+var array<int> obStartBar = array.new<int>()
+var array<int> obMitBar = array.new<int>()
+
+var array<float> liqPrice = array.new<float>()
+var array<int> liqSide = array.new<int>()
+var array<int> liqTouches = array.new<int>()
+var array<int> liqBar = array.new<int>()
+var array<int> liqSweptBar = array.new<int>()
+
+var float lastSwingHigh = na
+var int lastSwingHighBar = -1
+var float lastSwingLow = na
+var int lastSwingLowBar = -1
+var int lastSwingKind = 0
+var string structTrend = "neutral"
+
+var float oteBullLow = na
+var float oteBullHigh = na
+var float oteBullImpLow = na
+var float oteBullImpHigh = na
+var int oteBullBar = -1
+var float oteBearLow = na
+var float oteBearHigh = na
+var float oteBearImpLow = na
+var float oteBearImpHigh = na
+var int oteBearBar = -1
+
+var int lastStructureBar = -9999
+var int lastStructureSide = 0
+var bool lastStructureChoCh = false
+var int lastSweepBar = -9999
+var int lastSweepSide = 0
+var float lastSweepPrice = na
+var int lastSweepTouches = 0
+
+var array<int> lastSigBar = array.from(-9999, -9999, -9999, -9999, -9999, -9999, -9999, -9999)
+var float bestConf = -1.0
+var float bestRR = 0.0
+var int bestSide = 0
+var float bestEntry = na
+var float bestStop = na
+var string bestStrat = ""
+var string bestMsg = ""
+
+if barstate.isconfirmed
+    float atrVal = ta.atr(14)
+    float emaFast = ta.ema(close, 21)
+    float emaSlow = ta.ema(close, 55)
+    float volRatio = volume / math.max(ta.sma(volume, 20), 1e-9)
+    float buf = stopBufferAtr * atrVal
+    bool bullBias = emaFast > emaSlow
+    bool bearBias = emaFast < emaSlow
+    bool allowLong = not useHtfFilter or htfUp
+    bool allowShort = not useHtfFilter or not htfUp
+    bool volHigh = volRatio > volConfirm
+
+    // 1) 已确认摆动点（ta.pivothigh/low 在 N 根之后才返回，严格极值，无未来函数）
+    float ph = ta.pivothigh(high, swingLen, swingLen)
+    float pl = ta.pivotlow(low, swingLen, swingLen)
+    if not na(ph)
+        bool replaceHigh = lastSwingKind == 1 and ph > lastSwingHigh
+        if lastSwingKind != 1 or replaceHigh
+            lastSwingHigh := ph
+            lastSwingHighBar := bar_index - swingLen
+        lastSwingKind := 1
+
+        // 流动性池聚类（equal highs / swing high）
+        bool merged = false
+        float tol = equalTolAtr * math.max(atrVal, 1e-9)
+        for i = 0 to array.size(liqPrice) - 1
+            if not merged and array.get(liqSide, i) == 1 and array.get(liqSweptBar, i) == -1 and math.abs(array.get(liqPrice, i) - ph) <= tol
+                float newPrice = (array.get(liqPrice, i) + ph) / 2.0
+                array.set(liqPrice, i, newPrice)
+                array.set(liqTouches, i, array.get(liqTouches, i) + 1)
+                array.set(liqBar, i, bar_index)
+                merged := true
+        if not merged
+            array.push(liqPrice, ph)
+            array.push(liqSide, 1)
+            array.push(liqTouches, 1)
+            array.push(liqBar, bar_index)
+            array.push(liqSweptBar, -1)
+            line.new(bar_index - swingLen, ph, bar_index + 30, ph, color = colLiq, style = line.style_dotted, width = 1)
+
+        // 由前一低点到该高点构建多头 OTE
+        if not na(lastSwingLow) and ph > lastSwingLow
+            float leg = ph - lastSwingLow
+            float zHigh = ph - oteStart * leg
+            float zLow = ph - oteEnd * leg
+            if zLow > 0.0
+                oteBullLow := zLow
+                oteBullHigh := zHigh
+                oteBullImpLow := lastSwingLow
+                oteBullImpHigh := ph
+                oteBullBar := bar_index
+                box.new(bar_index, zHigh, bar_index + 40, zLow, border_color = color.new(colOte, 30), bg_color = colOte, border_width = 1)
+    else if not na(pl)
+        bool replaceLow = lastSwingKind == -1 and pl < lastSwingLow
+        if lastSwingKind != -1 or replaceLow
+            lastSwingLow := pl
+            lastSwingLowBar := bar_index - swingLen
+        lastSwingKind := -1
+
+        bool mergedLow = false
+        float tolLow = equalTolAtr * math.max(atrVal, 1e-9)
+        for i = 0 to array.size(liqPrice) - 1
+            if not mergedLow and array.get(liqSide, i) == -1 and array.get(liqSweptBar, i) == -1 and math.abs(array.get(liqPrice, i) - pl) <= tolLow
+                float newLow = (array.get(liqPrice, i) + pl) / 2.0
+                array.set(liqPrice, i, newLow)
+                array.set(liqTouches, i, array.get(liqTouches, i) + 1)
+                array.set(liqBar, i, bar_index)
+                mergedLow := true
+        if not mergedLow
+            array.push(liqPrice, pl)
+            array.push(liqSide, -1)
+            array.push(liqTouches, 1)
+            array.push(liqBar, bar_index)
+            array.push(liqSweptBar, -1)
+            line.new(bar_index - swingLen, pl, bar_index + 30, pl, color = colLiq, style = line.style_dotted, width = 1)
+
+        if not na(lastSwingHigh) and lastSwingHigh > pl
+            float legDown = lastSwingHigh - pl
+            float zLowDown = pl + oteStart * legDown
+            float zHighDown = pl + oteEnd * legDown
+            oteBearLow := zLowDown
+            oteBearHigh := zHighDown
+            oteBearImpLow := pl
+            oteBearImpHigh := lastSwingHigh
+            oteBearBar := bar_index
+            box.new(bar_index, zHighDown, bar_index + 40, zLowDown, border_color = color.new(colOte, 30), bg_color = colOte, border_width = 1)
+
+    // 2) 结构突破 BOS / CHoCH 与订单块（structure.py）
+    int eventSide = 0
+    bool eventChoch = false
+    if not na(lastSwingHigh) and lastSwingHighBar < bar_index and close > lastSwingHigh
+        eventSide := 1
+        eventChoch := structTrend == "bearish"
+        structTrend := "bullish"
+        lastSwingHigh := na
+        lastSwingHighBar := -1
+    else if not na(lastSwingLow) and lastSwingLowBar < bar_index and close < lastSwingLow
+        eventSide := -1
+        eventChoch := structTrend == "bullish"
+        structTrend := "bearish"
+        lastSwingLow := na
+        lastSwingLowBar := -1
+
+    if eventSide != 0
+        lastStructureBar := bar_index
+        lastStructureSide := eventSide
+        lastStructureChoCh := eventChoch
+        label.new(bar_index, close, text = (eventChoch ? "CHoCH " : "BOS ") + (eventSide == 1 ? "↑" : "↓"), style = (eventSide == 1 ? label.style_label_up : label.style_label_down), color = (eventSide == 1 ? color.new(color.teal, 25) : color.new(color.orange, 25)), textcolor = color.white, size = size.tiny)
+        int obStartBar = -1
+        for k = 1 to obLookback
+            if obStartBar == -1 and ((eventSide == 1 and close[k] < open[k]) or (eventSide == -1 and close[k] > open[k]))
+                obStartBar := bar_index - k
+        if obStartBar != -1
+            float obTopVal = high[bar_index - obStartBar]
+            float obBotVal = low[bar_index - obStartBar]
+            array.push(obTop, obTopVal)
+            array.push(obBottom, obBotVal)
+            array.push(obSide, eventSide)
+            array.push(obBar, bar_index)
+            array.push(obStartBar, obStartBar)
+            array.push(obMitBar, -1)
+            box.new(obStartBar, obTopVal, bar_index + 24, obBotVal, border_color = color.new(colOb, 10), bg_color = colOb, border_width = 1)
+
+    // 3) 三根 K 线 FVG 形成（low > high[2] / high < low[2]）
+    bool newBullFvg = low > high[2]
+    bool newBearFvg = high < low[2]
+    if (newBullFvg or newBearFvg) and (newBullFvg ? (low - high[2]) : (low[2] - high)) >= minFvgAtr * atrVal and volRatio >= minFvgVol
+        float gapTop = newBullFvg ? low : low[2]
+        float gapBot = newBullFvg ? high[2] : high
+        array.push(fvgTop, gapTop)
+        array.push(fvgBottom, gapBot)
+        array.push(fvgOrigSide, newBullFvg ? 1 : -1)
+        array.push(fvgBar, bar_index)
+        array.push(fvgFilled, false)
+        array.push(fvgInvalid, false)
+        array.push(fvgInverted, false)
+        array.push(fvgSigBar, -9999)
+        box.new(bar_index, gapTop, bar_index + 20, gapBot, border_color = color.new(colFvg, 15), bg_color = colFvg, border_width = 1)
+
+    // 4) FVG 生命周期：filled -> invalidated -> inverted (IFVG)
+    for i = 0 to array.size(fvgTop) - 1
+        if array.get(fvgBar, i) < bar_index
+            int orig = array.get(fvgOrigSide, i)
+            bool filled = array.get(fvgFilled, i)
+            bool invalid = array.get(fvgInvalid, i)
+            bool inverted = array.get(fvgInverted, i)
+            float gTop = array.get(fvgTop, i)
+            float gBot = array.get(fvgBottom, i)
+            if orig == 1
+                if not filled and low <= gTop
+                    filled := true
+                if not invalid and low <= gBot
+                    invalid := true
+                if invalid and not inverted and close > gTop
+                    inverted := true
+                    label.new(bar_index, gTop, text = "IFVG", style = label.style_label_down, color = color.new(color.fuchsia, 15), textcolor = color.white, size = size.tiny)
+            else
+                if not filled and high >= gBot
+                    filled := true
+                if not invalid and high >= gTop
+                    invalid := true
+                if invalid and not inverted and close < gBot
+                    inverted := true
+                    label.new(bar_index, gBot, text = "IFVG", style = label.style_label_up, color = color.new(color.fuchsia, 15), textcolor = color.white, size = size.tiny)
+            array.set(fvgFilled, i, filled)
+            array.set(fvgInvalid, i, invalid)
+            array.set(fvgInverted, i, inverted)
+
+    // 5) OB 缓释（确认后下一根 K 线回踩即视为 mitigated）
+    for i = 0 to array.size(obTop) - 1
+        if array.get(obBar, i) < bar_index and array.get(obMitBar, i) == -1
+            if (array.get(obSide, i) == 1 and low <= array.get(obTop, i)) or (array.get(obSide, i) == -1 and high >= array.get(obBottom, i))
+                array.set(obMitBar, i, bar_index)
+
+    // 6) 流动性扫除：wick 越过且收盘回到池内
+    for i = 0 to array.size(liqPrice) - 1
+        if array.get(liqBar, i) < bar_index and array.get(liqSweptBar, i) == -1
+            float lp = array.get(liqPrice, i)
+            if array.get(liqSide, i) == 1 and high > lp and close < lp
+                array.set(liqSweptBar, i, bar_index)
+                lastSweepBar := bar_index
+                lastSweepSide := -1
+                lastSweepPrice := lp
+                lastSweepTouches := array.get(liqTouches, i)
+                label.new(bar_index, lp, text = "SWEEP H", style = label.style_label_down, color = color.new(color.yellow, 15), textcolor = color.black, size = size.tiny)
+            else if array.get(liqSide, i) == -1 and low < lp and close > lp
+                array.set(liqSweptBar, i, bar_index)
+                lastSweepBar := bar_index
+                lastSweepSide := 1
+                lastSweepPrice := lp
+                lastSweepTouches := array.get(liqTouches, i)
+                label.new(bar_index, lp, text = "SWEEP L", style = label.style_label_up, color = color.new(color.yellow, 15), textcolor = color.black, size = size.tiny)
+
+    // 7) 逐策略评分，选出置信度最高（同分比 RR）的候选
+    bestConf := -1.0
+    bestRR := 0.0
+    bestSide := 0
+    bestEntry := na
+    bestStop := na
+    bestStrat := ""
+    bestMsg := ""
+
+    // ── SMC：CHoCH + 就近扫流动性 + 订单块共振 ──
+    if enableSmc and lastStructureBar == bar_index and lastStructureChoCh and lastSweepBar <= bar_index and bar_index - lastSweepBar <= sweepLookback and lastSweepSide == lastStructureSide and not na(lastSweepPrice)
+        int smcSide = lastStructureSide
+        bool smcOk = smcSide == 1 ? allowLong : allowShort
+        if smcOk
+            float baseStop = lastSweepPrice
+            int obIdx = -1
+            for i = 0 to array.size(obSide) - 1
+                if array.get(obSide, i) == smcSide and array.get(obBar, i) <= bar_index
+                    // _nearest_block 取同向 OB 中 confirmed_index 最大者（最新）
+                    if obIdx == -1 or array.get(obBar, i) > array.get(obBar, obIdx)
+                        obIdx := i
+            bool hasOb = obIdx != -1
+            if hasOb
+                baseStop := smcSide == 1 ? array.get(obBottom, obIdx) : array.get(obTop, obIdx)
+            float smcStop = smcSide == 1 ? baseStop - buf : baseStop + buf
+            float smcRisk = math.abs(close - smcStop)
+            float smcTarget = close + (smcSide == 1 ? 1.0 : -1.0) * smcRisk * targetRR
+            float smcRR = smcRisk > 0.0 ? math.abs(smcTarget - close) / smcRisk : 0.0
+            bool smcTrend = smcSide == 1 ? bullBias : bearBias
+            float smcConf = scoreConf(34.0, true, true, false, hasOb, false, false, smcTrend, volRatio > 1.2)
+            if smcRisk > 0.0 and (maxRiskAtr <= 0.0 or smcRisk <= maxRiskAtr * atrVal) and smcConf >= minConfidence and smcRR >= minRR and (smcConf > bestConf or (smcConf == bestConf and smcRR > bestRR))
+                bestConf := smcConf
+                bestRR := smcRR
+                bestSide := smcSide
+                bestEntry := close
+                bestStop := smcStop
+                bestStrat := "smc"
+                bestMsg := "SMC 反转" + (smcSide == 1 ? "做多" : "做空") + "：扫流动性 + CHoCH"
+
+    // ── IFVG：反向缺口回踩并收盘站回有效侧 ──
+    if enableIfvg
+        for i = 0 to array.size(fvgTop) - 1
+            if array.get(fvgBar, i) < bar_index and array.get(fvgInverted, i) and bar_index - array.get(fvgSigBar, i) >= cooldownBars and low <= array.get(fvgTop, i) and high >= array.get(fvgBottom, i)
+                int effSide = -array.get(fvgOrigSide, i)
+                bool touches = (effSide == 1 and close > array.get(fvgTop, i)) or (effSide == -1 and close < array.get(fvgBottom, i))
+                bool ifvgOk = (effSide == 1 ? allowLong : allowShort) and touches
+                if ifvgOk
+                    float ifvgStop = effSide == 1 ? array.get(fvgBottom, i) - buf : array.get(fvgTop, i) + buf
+                    float ifvgRisk = math.abs(close - ifvgStop)
+                    float ifvgTarget = close + (effSide == 1 ? 1.0 : -1.0) * ifvgRisk * targetRR
+                    float ifvgRR = ifvgRisk > 0.0 ? math.abs(ifvgTarget - close) / ifvgRisk : 0.0
+                    bool ifvgTrend = effSide == 1 ? bullBias : bearBias
+                    float ifvgConf = scoreConf(28.0, false, false, false, false, true, false, ifvgTrend, volHigh)
+                    if ifvgRisk > 0.0 and (maxRiskAtr <= 0.0 or ifvgRisk <= maxRiskAtr * atrVal) and ifvgConf >= minConfidence and ifvgRR >= minRR and (ifvgConf > bestConf or (ifvgConf == bestConf and ifvgRR > bestRR))
+                        bestConf := ifvgConf
+                        bestRR := ifvgRR
+                        bestSide := effSide
+                        bestEntry := close
+                        bestStop := ifvgStop
+                        bestStrat := "ifvg"
+                        bestMsg := "IFVG 反转" + (effSide == 1 ? "做多" : "做空") + "：回踩反向缺口"
+                        array.set(fvgSigBar, i, bar_index)
+
+    // ── OTE：0.618-0.79 回调区 ──
+    if enableOte and not na(oteBullLow) and oteBullBar <= bar_index and bar_index - oteBullBar <= oteMaxAge and oteBullImpHigh - oteBullImpLow > atrVal * 1.5 and low <= oteBullHigh and high >= oteBullLow and (structTrend == "bullish" or structTrend == "neutral") and allowLong
+        float oteLongStop = math.min(oteBullLow, oteBullImpLow) - buf
+        float oteLongRisk = math.abs(close - oteLongStop)
+        float oteLongRR = oteLongRisk > 0.0 ? targetRR : 0.0
+        float oteLongConf = scoreConf(26.0, false, false, false, false, false, true, false, volHigh)
+        if oteLongRisk > 0.0 and (maxRiskAtr <= 0.0 or oteLongRisk <= maxRiskAtr * atrVal) and oteLongConf >= minConfidence and oteLongRR >= minRR and (oteLongConf > bestConf or (oteLongConf == bestConf and oteLongRR > bestRR))
+            bestConf := oteLongConf
+            bestRR := oteLongRR
+            bestSide := 1
+            bestEntry := close
+            bestStop := oteLongStop
+            bestStrat := "ote"
+            bestMsg := "OTE 回调做多：进入最优入场带"
+
+    if enableOte and not na(oteBearLow) and oteBearBar <= bar_index and bar_index - oteBearBar <= oteMaxAge and oteBearImpHigh - oteBearImpLow > atrVal * 1.5 and high >= oteBearLow and low <= oteBearHigh and (structTrend == "bearish" or structTrend == "neutral") and allowShort
+        float oteShortStop = math.max(oteBearHigh, oteBearImpHigh) + buf
+        float oteShortRisk = math.abs(close - oteShortStop)
+        float oteShortRR = oteShortRisk > 0.0 ? targetRR : 0.0
+        float oteShortConf = scoreConf(26.0, false, false, false, false, false, true, false, volHigh)
+        if oteShortRisk > 0.0 and (maxRiskAtr <= 0.0 or oteShortRisk <= maxRiskAtr * atrVal) and oteShortConf >= minConfidence and oteShortRR >= minRR and (oteShortConf > bestConf or (oteShortConf == bestConf and oteShortRR > bestRR))
+            bestConf := oteShortConf
+            bestRR := oteShortRR
+            bestSide := -1
+            bestEntry := close
+            bestStop := oteShortStop
+            bestStrat := "ote"
+            bestMsg := "OTE 回调做空：进入最优入场带"
+
+    // ── PB：趋势内回踩订单块后突破区块边界 ──
+    if enablePb
+        for i = 0 to array.size(obTop) - 1
+            int pbSide = array.get(obSide, i)
+            bool pbTrendOk = pbSide == 1 ? (bullBias and structTrend == "bullish" and allowLong and close > array.get(obTop, i)) : (bearBias and structTrend == "bearish" and allowShort and close < array.get(obBottom, i))
+            if array.get(obBar, i) <= bar_index and array.get(obMitBar, i) != -1 and bar_index - array.get(obMitBar, i) <= 16 and pbTrendOk
+                bool confluent = false
+                for g = 0 to array.size(fvgTop) - 1
+                    // _confluent_gap：有效方向与 PB 同向（未反转取原方向，反转取反方向），且不与 OB 重叠的无效缺口排除
+                    int gEff = array.get(fvgInverted, g) ? -array.get(fvgOrigSide, g) : array.get(fvgOrigSide, g)
+                    bool gValid = array.get(fvgInverted, g) or not array.get(fvgInvalid, g)
+                    if not confluent and gValid and array.get(fvgBar, g) <= bar_index and gEff == pbSide and array.get(fvgBottom, g) <= array.get(obTop, i) and array.get(fvgTop, g) >= array.get(obBottom, i)
+                        confluent := true
+                float pbStop = pbSide == 1 ? array.get(obBottom, i) - buf : array.get(obTop, i) + buf
+                float pbRisk = math.abs(close - pbStop)
+                float pbTarget = close + (pbSide == 1 ? 1.0 : -1.0) * pbRisk * targetRR
+                float pbRR = pbRisk > 0.0 ? math.abs(pbTarget - close) / pbRisk : 0.0
+                float pbConf = scoreConf(24.0, false, false, true, true, confluent, false, false, volHigh)
+                if pbRisk > 0.0 and (maxRiskAtr <= 0.0 or pbRisk <= maxRiskAtr * atrVal) and pbConf >= minConfidence and pbRR >= minRR and (pbConf > bestConf or (pbConf == bestConf and pbRR > bestRR))
+                    bestConf := pbConf
+                    bestRR := pbRR
+                    bestSide := pbSide
+                    bestEntry := close
+                    bestStop := pbStop
+                    bestStrat := "pb"
+                    bestMsg := "PB 回踩突破" + (pbSide == 1 ? "做多" : "做空") + "：订单块 + FVG 共振"
+
+    // 8) 冷却与告警（event_key = symbol|timeframe|side|price|strategy）
+    if bestSide != 0 and not na(bestEntry)
+        int stratIdx = bestStrat == "smc" ? 0 : bestStrat == "ifvg" ? 1 : bestStrat == "ote" ? 2 : 3
+        int keyIdx = stratIdx * 2 + (bestSide == 1 ? 0 : 1)
+        bool cooled = bar_index - array.get(lastSigBar, keyIdx) >= cooldownBars
+        if cooled
+            array.set(lastSigBar, keyIdx, bar_index)
+            emitSignal(bestSide, bestEntry, bestStop, bestConf, bestStrat, bestMsg)
+
+    // 9) 有界裁剪，保持图表对象与内存稳定
+    if array.size(fvgTop) > 24
+        array.shift(fvgTop)
+        array.shift(fvgBottom)
+        array.shift(fvgOrigSide)
+        array.shift(fvgBar)
+        array.shift(fvgFilled)
+        array.shift(fvgInvalid)
+        array.shift(fvgInverted)
+        array.shift(fvgSigBar)
+    if array.size(obTop) > 16
+        array.shift(obTop)
+        array.shift(obBottom)
+        array.shift(obSide)
+        array.shift(obBar)
+        array.shift(obStartBar)
+        array.shift(obMitBar)
+    if array.size(liqPrice) > 40
+        array.shift(liqPrice)
+        array.shift(liqSide)
+        array.shift(liqTouches)
+        array.shift(liqBar)
+        array.shift(liqSweptBar)

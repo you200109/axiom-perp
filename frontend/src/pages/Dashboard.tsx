@@ -1,0 +1,614 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  BrainCircuit,
+  Droplets,
+  Gauge,
+  Layers3,
+  Radio,
+  ShieldAlert,
+  Sparkles,
+  Target,
+  TrendingUp,
+} from 'lucide-react';
+import { api } from '../api';
+import {
+  errorMessage,
+  dataSourceLabel,
+  formatCompact,
+  formatPrice,
+  formatSignedPct,
+  formatTime,
+  liquidityBiasLabel,
+  liquidityKindLabel,
+  pnlTone,
+  regimeLabel,
+  signalStatusLabel,
+  structureKindLabel,
+  structureSideLabel,
+  strategyLabel,
+  strategyShort,
+  trendLabel,
+} from '../format';
+import type { DashboardData, DerivativesSnapshot, Signal } from '../types';
+import { MarketChart } from '../components/Charts';
+import {
+  Badge,
+  Button,
+  Card,
+  ConfidenceRing,
+  EmptyState,
+  ErrorPanel,
+  MetricCard,
+  PanelHeader,
+  SkeletonBlock,
+} from '../components/Ui';
+
+interface DashboardProps {
+  symbol: string;
+  timeframe: string;
+  refreshToken: number;
+  onSourceChange: (source: string) => void;
+}
+
+function SignalCard({ signal }: { signal: Signal }) {
+  const long = signal.side === 'long';
+  const status = signalStatusLabel(signal.status);
+  return (
+    <article className={`signal-card ${long ? 'signal-long' : 'signal-short'}`}>
+      <div className="signal-head">
+        <ConfidenceRing value={signal.confidence} />
+        <div className="signal-title">
+          <div className="signal-tags">
+            <Badge tone={long ? 'positive' : 'negative'}>
+              {long ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+              {long ? '做多' : '做空'}
+            </Badge>
+            <Badge tone="accent">{strategyShort(signal.strategy)}</Badge>
+            <Badge tone={status.tone}>{status.label}</Badge>
+          </div>
+          <strong>{strategyLabel(signal.strategy)}</strong>
+          <span>{formatTime(signal.time)} · R:R {signal.rr.toFixed(2)}</span>
+        </div>
+      </div>
+      <div className="signal-levels">
+        <div>
+          <span>入场</span>
+          <b>{formatPrice(signal.entry)}</b>
+        </div>
+        <div>
+          <span>止损</span>
+          <b className="tone-negative">{formatPrice(signal.stop)}</b>
+        </div>
+        <div>
+          <span>止盈</span>
+          <b className="tone-positive">{formatPrice(signal.take_profit)}</b>
+        </div>
+      </div>
+      {signal.reasons.length > 0 && (
+        <div className="signal-reasons">
+          {signal.reasons.slice(0, 3).map((reason) => (
+            <span key={reason}>{reason}</span>
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: DashboardProps) {
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reload, setReload] = useState(0);
+  const [lastSynced, setLastSynced] = useState<Date | null>(null);
+  const [refreshPaused, setRefreshPaused] = useState(false);
+  const requestRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    const requestId = requestRef.current + 1;
+    requestRef.current = requestId;
+    const load = (showLoading: boolean) => {
+      if (inFlight || document.visibilityState === 'hidden') {
+        setRefreshPaused(document.visibilityState === 'hidden');
+        return;
+      }
+      inFlight = true;
+      if (showLoading) setLoading(true);
+      api
+        .dashboard(symbol, timeframe)
+        .then((result) => {
+          if (cancelled || !mountedRef.current || requestId !== requestRef.current) return;
+          setData(result);
+          setError(null);
+          setLastSynced(new Date());
+          onSourceChange(result.source);
+        })
+        .catch((reason: unknown) => {
+          if (cancelled || !mountedRef.current || requestId !== requestRef.current) return;
+          setError(errorMessage(reason));
+        })
+        .finally(() => {
+          inFlight = false;
+          if (!cancelled && mountedRef.current && requestId === requestRef.current) setLoading(false);
+        });
+    };
+
+    load(true);
+    timer = window.setInterval(() => load(false), 5_000);
+    const onVisibility = () => {
+      const hidden = document.visibilityState === 'hidden';
+      setRefreshPaused(hidden);
+      if (!hidden) load(false);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer != null) window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [symbol, timeframe, refreshToken, reload, onSourceChange]);
+
+  const orderedSignals = useMemo(() => {
+    if (!data) return [];
+    return [...data.signals].sort((a, b) => {
+      const activeDelta = Number(b.status === 'active') - Number(a.status === 'active');
+      return activeDelta || b.time - a.time;
+    });
+  }, [data]);
+
+  if (error && !data) {
+    return (
+      <div className="page">
+        <ErrorPanel
+          message={error}
+          onRetry={() => setReload((value) => value + 1)}
+          title="市场结构数据暂不可用"
+        />
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="page">
+        <div className="page-heading">
+          <div>
+            <div className="eyebrow">行情指挥台</div>
+            <h1>行情工作台</h1>
+            <p>正在解码 {symbol} 的市场结构与流动性。</p>
+          </div>
+        </div>
+        <div className="stats-grid">
+          {Array.from({ length: 6 }).map((_, index) => (
+            <SkeletonBlock key={index} height={112} />
+          ))}
+        </div>
+        <SkeletonBlock height={590} />
+      </div>
+    );
+  }
+
+  const stats = data.stats;
+  const lastStructure = data.overlays.structure[data.overlays.structure.length - 1];
+  const unswept流动性 = data.overlays.liquidity.filter((item) => !item.swept);
+  const openGaps = data.overlays.fvgs.filter((gap) => gap.status === 'open' || gap.status === 'partial').length;
+  const activeBlocks = data.overlays.order_blocks.filter((block) => block.status === 'active').length;
+  const rangePosition =
+    stats.high_24h > stats.low_24h
+      ? ((stats.price - stats.low_24h) / (stats.high_24h - stats.low_24h)) * 100
+      : 50;
+  const biasTone = stats.bias_score >= 60 ? 'positive' : stats.bias_score <= 40 ? 'negative' : 'neutral';
+  const trendTone = stats.trend === 'bullish' ? 'positive' : stats.trend === 'bearish' ? 'negative' : 'neutral';
+  const changeTone = pnlTone(stats.change_pct);
+  const priceSide = stats.price >= stats.equilibrium ? '溢价区' : '折价区';
+  const liquidityBias = liquidityBiasLabel(stats.liquidity_bias);
+  const fundingRate = stats.funding_rate ?? data.derivatives?.funding?.rate_pct ?? null;
+  const forming = stats.forming_bar ?? null;
+  const formingText = forming && forming.length >= 5
+    ? `开 ${formatPrice(forming[1])} · 高 ${formatPrice(forming[2])} · 低 ${formatPrice(forming[3])} · 收 ${formatPrice(forming[4])}`
+    : '当前未取得形成中 K 线';
+
+  const fallbackNotes = [
+    `${symbol} 在 ${timeframe} 周期呈现${trendLabel(stats.trend)}，当前结构强度评分 ${Math.round(stats.bias_score)}/100。`,
+    `现价位于均衡位 ${formatPrice(stats.equilibrium)} 的${priceSide}，24 小时区间位置约 ${rangePosition.toFixed(0)}%。`,
+    `流动性偏向为“${liquidityBias}”，当前识别到 ${unswept流动性.length} 个未扫流动性池。`,
+  ];
+  const notes = data.market_notes.length > 0 ? data.market_notes.slice(0, 4) : fallbackNotes;
+
+  return (
+    <div className="page dashboard-page">
+      <div className="page-heading">
+        <div>
+          <div className="eyebrow">行情指挥台</div>
+          <h1>行情工作台</h1>
+          <p>
+            {data.symbol} · {data.timeframe} · 最近更新 {formatTime(data.generated_at, false)}
+            {lastSynced ? ` · 自动同步 ${formatTime(lastSynced, false)}` : ''}
+          </p>
+        </div>
+        <div className="heading-tags">
+          <Badge tone={data.source === 'synthetic' ? 'warning' : 'info'} dot>
+            {data.source === 'synthetic' ? '合成数据' : `数据源 ${dataSourceLabel(data.source)}`}
+          </Badge>
+          <Badge tone={stats.trend === 'bullish' ? 'positive' : stats.trend === 'bearish' ? 'negative' : 'neutral'}>
+            <Radio size={12} />
+            {stats.timeframe ?? timeframe} 结构
+          </Badge>
+        </div>
+      </div>
+
+      {error && (
+        <div className="inline-warning">
+          <ShieldAlert size={15} />
+          刷新失败，当前显示上一次结果：{error}
+          <button type="button" onClick={() => setReload((value) => value + 1)}>
+            重试
+          </button>
+        </div>
+      )}
+
+      {refreshPaused && (
+        <div className="inline-warning">
+          <ShieldAlert size={15} />
+          页面已隐藏，自动刷新已暂停；返回页面后会自动恢复。
+        </div>
+      )}
+
+      <div className="stats-grid">
+        <MetricCard
+          className="metric-price"
+          label={`${data.symbol.split('/')[0]} 永续价格`}
+          value={formatPrice(stats.price)}
+          hint={
+            <span className={`inline-change tone-${changeTone}`}>
+              {stats.change_pct >= 0 ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
+              {formatSignedPct(stats.change_pct)}
+              <em>24h</em>
+            </span>
+          }
+          tone={changeTone}
+          icon={<ArrowUpRight size={16} />}
+        />
+        <MetricCard
+          label="市场结构"
+          value={trendLabel(stats.trend)}
+          hint={`${regimeLabel(stats.regime)} · ${lastStructure ? structureKindLabel(lastStructure.kind) : '等待结构突破'}`}
+          tone={trendTone}
+          icon={<TrendingUp size={16} />}
+        />
+        <MetricCard
+          label="多空偏向"
+          value={`${Math.round(stats.bias_score)} / 100`}
+          hint={stats.bias_score >= 60 ? '多头结构占优' : stats.bias_score <= 40 ? '空头结构占优' : '多空结构均衡'}
+          tone={biasTone}
+          icon={<Gauge size={16} />}
+          progress={stats.bias_score}
+        />
+        <MetricCard
+          label="ATR 波动基准"
+          value={formatPrice(stats.atr)}
+          hint={`24h 区间位置 ${rangePosition.toFixed(0)}%`}
+          tone="neutral"
+          icon={<Layers3 size={16} />}
+        />
+        <MetricCard
+          label="流动性偏向"
+          value={liquidityBias}
+          hint={`${unswept流动性.length} 个未扫流动性池`}
+          tone={unswept流动性.length > 0 ? 'info' : 'neutral'}
+          icon={<Droplets size={16} />}
+        />
+        <MetricCard
+          label="24h 成交额"
+          value={`$${formatCompact(stats.volume_24h)}`}
+          hint={`高 ${formatPrice(stats.high_24h)} · 低 ${formatPrice(stats.low_24h)}`}
+          tone="neutral"
+        />
+        <MetricCard
+          label="资金费率"
+          value={
+            fundingRate != null
+              ? `${fundingRate.toFixed(4)}%${stats.funding_rate != null ? '（最新）' : ''}`
+              : '—'
+          }
+          hint={`形成中 K 线 · ${formingText}`}
+          tone={fundingRate != null ? pnlTone(fundingRate) : 'neutral'}
+        />
+      </div>
+
+      <div className="dashboard-grid">
+        <div className="dashboard-main">
+          <Card className="chart-card">
+            <PanelHeader
+              eyebrow="SMC 结构图"
+              title="市场结构图谱"
+              subtitle="订单流区域、结构突破、流动性池与入场定位叠加"
+              actions={
+                <div className="chart-legend">
+                  <span><i className="legend-swatch fvg" />公允价值缺口</span>
+                  <span><i className="legend-swatch ifvg" />反转失衡</span>
+                  <span><i className="legend-swatch ob" />订单块</span>
+                  <span><i className="legend-swatch liq" />流动性</span>
+                  <span><i className="legend-swatch ote" />黄金回撤区</span>
+                </div>
+              }
+            />
+            <MarketChart data={data} />
+            <div className="chart-footer">
+              <span>滚轮缩放 · 拖动平移 · 悬浮查看开高低收与成交量</span>
+              <div>
+                <span>{openGaps} 个未回补失衡</span>
+                <span>{activeBlocks} 个有效订单块</span>
+                <span>{data.overlays.structure.length} 次结构事件</span>
+              </div>
+            </div>
+          </Card>
+
+          <div className="matrix-grid">
+            <Card className="matrix-card">
+              <div className="matrix-icon demand"><TrendingUp size={17} /></div>
+              <div>
+                <span className="matrix-label">结构状态</span>
+                <strong>{trendLabel(stats.trend)}</strong>
+                <p>
+                  {lastStructure
+                    ? `最近${structureKindLabel(lastStructure.kind)}位于 ${formatPrice(lastStructure.price)}`
+                    : '尚未确认新的结构突破或结构反转'}
+                </p>
+              </div>
+            </Card>
+            <Card className="matrix-card">
+              <div className="matrix-icon liquidity"><Droplets size={17} /></div>
+              <div>
+                <span className="matrix-label">流动性图谱</span>
+                <strong>{liquidityBias}</strong>
+                <p>{unswept流动性.length > 0 ? `上方/下方共 ${unswept流动性.length} 个待扫池` : '流动性池已基本扫清'}</p>
+              </div>
+            </Card>
+            <Card className="matrix-card">
+              <div className="matrix-icon range"><Target size={17} /></div>
+              <div>
+                <span className="matrix-label">交易区间</span>
+                <strong>{priceSide}</strong>
+                <p>
+                  {formatPrice(data.overlays.premium_discount.range_low)} — {formatPrice(data.overlays.premium_discount.range_high)}
+                </p>
+              </div>
+            </Card>
+            <Card className="matrix-card">
+              <div className="matrix-icon ote"><Target size={17} /></div>
+              <div>
+                <span className="matrix-label">黄金回撤区定位</span>
+                <strong>{data.overlays.ote.active ? '价格进入区域' : '等待回撤'}</strong>
+                <p>
+                  {data.overlays.ote.high > 0
+                    ? `${formatPrice(data.overlays.ote.low)} — ${formatPrice(data.overlays.ote.high)}`
+                    : '当前无有效黄金回撤区'}
+                </p>
+              </div>
+            </Card>
+          </div>
+
+          <div className="lower-grid">
+            <Card>
+              <PanelHeader title="结构事件" subtitle="已确认的结构突破 / 结构反转序列" eyebrow="结构事件" />
+              {data.overlays.structure.length === 0 ? (
+                <EmptyState title="暂无结构事件" description="等待价格以收盘价突破已确认摆动位。" />
+              ) : (
+                <div className="tape-list">
+                  {[...data.overlays.structure].slice(-7).reverse().map((event, index) => (
+                    <div className="tape-row" key={`${event.time}-${event.kind}-${index}`}>
+                      <span className={`tape-mark ${event.side === 'bullish' ? 'up' : 'down'}`}>
+                        {event.side === 'bullish' ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}
+                      </span>
+                      <div>
+                        <strong>{structureKindLabel(event.kind)}</strong>
+                        <span>{structureSideLabel(event.side)}结构事件</span>
+                      </div>
+                      <b>{formatPrice(event.price)}</b>
+                      <time>{formatTime(event.time)}</time>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+            <Card>
+              <PanelHeader title="关键流动性" subtitle="摆动高点 / 等高点与低点池" eyebrow="流动性分布" />
+              {data.overlays.liquidity.length === 0 ? (
+                <EmptyState title="暂无流动性池" description="需要更多摆动点以构建等高点或等低点。" />
+              ) : (
+                <div className="liquidity-list">
+                  {[...data.overlays.liquidity].slice(-7).reverse().map((level, index) => (
+                    <div className="liquidity-row" key={`${level.price}-${level.time}-${index}`}>
+                      <Badge tone={level.side === 'buy' ? 'negative' : 'positive'}>
+                        {level.side === 'buy' ? '买方流动性' : '卖方流动性'}
+                      </Badge>
+                      <div>
+                        <strong>{formatPrice(level.price)}</strong>
+                        <span>{liquidityKindLabel(level.kind)}</span>
+                      </div>
+                      <Badge tone={level.swept ? 'neutral' : 'info'}>{level.swept ? '已扫' : '待扫'}</Badge>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          </div>
+        </div>
+
+        <aside className="dashboard-rail">
+          <Card className="insight-card">
+            <div className="insight-head">
+              <div className="insight-icon"><BrainCircuit size={19} /></div>
+              <div>
+                <div className="eyebrow">结构研判</div>
+                <h2>AI 市场解读</h2>
+              </div>
+              <Badge tone="accent">规则引擎</Badge>
+            </div>
+            <div className="insight-score">
+              <div>
+                <span>结构偏向评分</span>
+                <strong className={`tone-${biasTone}`}>{Math.round(stats.bias_score)}</strong>
+                <em>/ 100</em>
+              </div>
+              <div className="bias-scale" aria-hidden="true">
+                <span className="scale-fill" style={{ width: `${stats.bias_score}%` }} />
+                <i style={{ left: '50%' }} />
+              </div>
+              <div className="scale-labels">
+                <span>空头</span>
+                <span>均衡</span>
+                <span>多头</span>
+              </div>
+            </div>
+            <ul className="insight-notes">
+              {notes.map((note, index) => (
+                <li key={`${note}-${index}`}>
+                  <span>{String(index + 1).padStart(2, '0')}</span>
+                  <p>{note}</p>
+                </li>
+              ))}
+            </ul>
+            <div className="insight-context">
+              <div>
+                <span>趋势 / 阶段</span>
+                <strong>{trendLabel(stats.trend)} · {regimeLabel(stats.regime)}</strong>
+              </div>
+              <div>
+                <span>交易区间</span>
+                <strong>{formatPrice(data.overlays.premium_discount.range_low)} — {formatPrice(data.overlays.premium_discount.range_high)}</strong>
+              </div>
+              <div>
+                <span>均衡位 EQ</span>
+                <strong>{formatPrice(stats.equilibrium)}</strong>
+              </div>
+            </div>
+            <p className="insight-disclaimer">
+              <Sparkles size={12} />
+              由可复现结构规则生成，仅用于量化研究，不构成投资建议。
+            </p>
+          </Card>
+
+          <Card className="signals-card">
+            <PanelHeader
+              eyebrow="交易机会队列"
+              title="策略信号"
+              subtitle="反转失衡 · 结构订单块 · 回踩延续 · 黄金回撤共振"
+              actions={<Badge tone={orderedSignals.length ? 'accent' : 'neutral'}>{orderedSignals.length}</Badge>}
+            />
+            {orderedSignals.length === 0 ? (
+              <EmptyState
+                icon={<Target size={21} />}
+                title="当前没有合格信号"
+                description="引擎只在新 K 线收盘并满足置信度与盈亏比门槛后生成信号。"
+              />
+            ) : (
+              <div className="signal-stack">
+                {orderedSignals.slice(0, 4).map((signal) => (
+                  <SignalCard key={signal.id} signal={signal} />
+                ))}
+              </div>
+            )}
+            {orderedSignals.length > 4 && (
+              <div className="signals-more">另有 {orderedSignals.length - 4} 条历史信号已归档</div>
+            )}
+          </Card>
+
+          <DerivativesCard data={data.derivatives} />
+
+          <div className="rail-note">
+            <ShieldAlert size={14} />
+            <span>研究模式默认不发送实盘订单。策略信号需经回测与模拟盘验证。</span>
+          </div>
+          <Button variant="ghost" size="sm" onClick={() => setReload((value) => value + 1)}>
+            {loading ? '同步中…' : '重新同步市场结构'}
+          </Button>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function DerivativesCard({ data }: { data?: DerivativesSnapshot }) {
+  if (!data) return null;
+  const oi = data.open_interest;
+  const funding = data.funding;
+  const liquidation = data.liquidation ?? {};
+  const fundingRate = funding?.rate_pct;
+  const liquidation24h = liquidation['total_usd_24h'];
+  const longShare = liquidation['long_share_pct_24h'];
+  const avgFunding = funding?.cross_exchange_avg_pct;
+  return (
+    <Card className="derivatives-card">
+      <PanelHeader
+        eyebrow="衍生品数据"
+        title="衍生品数据"
+        subtitle="CoinGlass · 持仓量 / 资金费率 / 强平"
+        actions={
+          <Badge tone={data.available ? 'accent' : 'neutral'}>{data.available ? 'CoinGlass' : '未连接'}</Badge>
+        }
+      />
+      {!data.available ? (
+        <EmptyState
+          title="衍生品数据不可用"
+          description={data.reason ?? '请配置 COINGLASS_API_KEY 后重试。'}
+        />
+      ) : (
+        <>
+          <div className="derivatives-grid">
+            <div>
+              <span>全网持仓量 OI</span>
+              <strong>{oi?.total_usd != null ? `$${formatCompact(oi.total_usd)}` : '—'}</strong>
+            </div>
+            <div>
+              <span>24h 持仓变化</span>
+              <strong className={`tone-${pnlTone(oi?.change_pct_24h)}`}>{formatSignedPct(oi?.change_pct_24h)}</strong>
+            </div>
+            <div>
+              <span>{funding?.exchange ? `资金费率 · ${funding.exchange}` : '资金费率'}</span>
+              <strong className={`tone-${pnlTone(fundingRate)}`}>
+                {fundingRate != null ? `${fundingRate.toFixed(4)}%` : '—'}
+              </strong>
+            </div>
+            <div>
+              <span>24h 强平</span>
+              <strong>{liquidation24h != null ? `$${formatCompact(liquidation24h)}` : '—'}</strong>
+            </div>
+            <div>
+              <span>多头强平占比</span>
+              <strong>{longShare != null ? `${longShare.toFixed(1)}%` : '—'}</strong>
+            </div>
+            <div>
+              <span>跨所资金费率均值</span>
+              <strong>{avgFunding != null ? `${avgFunding.toFixed(4)}%` : '—'}</strong>
+            </div>
+          </div>
+          {(data.notes ?? []).length > 0 && (
+            <ul className="insight-notes">
+              {(data.notes ?? []).map((note, index) => (
+                <li key={`${note}-${index}`}>
+                  <span>{String(index + 1).padStart(2, '0')}</span>
+                  <p>{note}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}

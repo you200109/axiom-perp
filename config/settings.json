@@ -1,0 +1,73 @@
+{
+  "trading": {
+    "symbols": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "SOL/USDT:USDT",
+      "BNB/USDT:USDT"
+    ],
+    "default_symbol": "ETH/USDT:USDT",
+    "timeframe": "15m",
+    "risk_per_trade_pct": 1,
+    "max_leverage": 3,
+    "max_drawdown_pct": 15,
+    "daily_loss_limit_pct": 3,
+    "max_open_positions": 2
+  },
+  "strategy": {
+    "min_confidence": 68,
+    "min_rr": 1.8,
+    "target_rr": 2.5,
+    "swing_length": 5,
+    "equal_level_tolerance_atr": 0.15,
+    "order_block_lookback": 12,
+    "ote_start": 0.618,
+    "ote_end": 0.79,
+    "max_hold_bars": 96,
+    "stop_buffer_atr": 0.18,
+    "break_even_after_r": 1,
+    "sweep_lookback": 6,
+    "signal_cooldown_bars": 6,
+    "ote_max_age_bars": 72,
+    "enabled_strategies": [
+      "pb",
+      "ifvg",
+      "smc",
+      "ote"
+    ]
+  },
+  "execution": {
+    "mode": "paper",
+    "starting_equity": 10000,
+    "fee_bps": 4,
+    "slippage_bps": 1.5,
+    "funding_rate_bps": 1,
+    "live_trading_enabled": false,
+    "exchange": "gate",
+    "funding_interval_bars": 32
+  },
+  "data": {
+    "provider": "auto",
+    "fallback_synthetic": true,
+    "request_timeout_seconds": 8,
+    "cache_ttl_seconds": 8
+  },
+  "paper": {
+    "tick_seconds": 15,
+    "confidence_buffer": 0,
+    "symbol": "BTC/USDT:USDT",
+    "timeframe": "15m",
+    "auto_start": true
+  },
+  "evolution": {
+    "enabled": false,
+    "interval_minutes": 240,
+    "trials": 24,
+    "limit": 1400,
+    "timeframe": "1h",
+    "symbol": "BTC/USDT:USDT",
+    "min_oos_trades": 8,
+    "min_oos_sharpe": 0,
+    "min_oos_return_pct": -2
+  }
+}

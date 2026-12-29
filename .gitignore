@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+node_modules/
+frontend/dist/
+var/
+.env
+.DS_Store
+
+
+pytest-of-*/
+frontend/*.tsbuildinfo

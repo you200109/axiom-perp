@@ -1,0 +1,371 @@
+export type Section =
+  | 'dashboard'
+  | 'backtest'
+  | 'optimizer'
+  | 'paper'
+  | 'risk'
+  | 'settings';
+
+export type Side = 'long' | 'short';
+export type Trend = 'bullish' | 'bearish' | 'range' | string;
+
+export interface Health {
+  status: string;
+  version: string;
+  live_trading_enabled: boolean;
+}
+
+export interface Swing {
+  time: number;
+  price: number;
+  kind: 'high' | 'low' | string;
+}
+
+export interface StructureEvent {
+  time: number;
+  price: number;
+  kind: 'BOS' | 'CHoCH' | string;
+  side: 'bullish' | 'bearish' | string;
+}
+
+export interface FairValueGap {
+  id: string;
+  side: 'bullish' | 'bearish' | string;
+  status: 'open' | 'partial' | 'filled' | 'inverted' | string;
+  top: number;
+  bottom: number;
+  start_time: number;
+  end_time: number | null;
+  label?: string;
+}
+
+export interface OrderBlock {
+  id: string;
+  side: 'bullish' | 'bearish' | string;
+  top: number;
+  bottom: number;
+  start_time: number;
+  confirmed_time: number;
+  status: string;
+}
+
+export interface LiquidityLevel {
+  price: number;
+  side: 'buy' | 'sell' | string;
+  kind: string;
+  swept: boolean;
+  time: number;
+}
+
+export interface OteZone {
+  active: boolean;
+  side?: string;
+  low: number;
+  high: number;
+  start_time: number;
+  end_time: number;
+}
+
+export interface PremiumDiscount {
+  equilibrium: number;
+  range_high: number;
+  range_low: number;
+}
+
+export interface Signal {
+  id: string;
+  time: number;
+  side: Side | string;
+  strategy: 'pb' | 'ifvg' | 'smc' | 'ote' | string;
+  entry: number;
+  stop: number;
+  take_profit: number;
+  confidence: number;
+  rr: number;
+  status: string;
+  reasons: string[];
+}
+
+export interface DashboardStats {
+  price: number;
+  timeframe: string;
+  change_pct: number;
+  high_24h: number;
+  low_24h: number;
+  volume_24h: number;
+  atr: number;
+  trend: Trend;
+  bias_score: number;
+  regime: string;
+  equilibrium: number;
+  liquidity_bias: string;
+  forming_bar?: number[] | null;
+  mark_price?: number;
+  funding_rate?: number;
+  live_price_source?: string;
+}
+
+export interface DashboardData {
+  symbol: string;
+  timeframe: string;
+  generated_at: string;
+  source: string;
+  stats: DashboardStats;
+  candles: number[][];
+  overlays: {
+    swings: Swing[];
+    structure: StructureEvent[];
+    fvgs: FairValueGap[];
+    order_blocks: OrderBlock[];
+    liquidity: LiquidityLevel[];
+    ote: OteZone;
+    premium_discount: PremiumDiscount;
+  };
+  signals: Signal[];
+  market_notes: string[];
+  derivatives?: DerivativesSnapshot;
+}
+
+export interface DerivativesSnapshot {
+  available: boolean;
+  source: string;
+  coin: string;
+  updated_at: number;
+  reason: string | null;
+  open_interest?: {
+    total_usd: number | null;
+    change_pct_1h: number | null;
+    change_pct_4h: number | null;
+    change_pct_24h: number | null;
+    top_exchanges: { exchange: string; open_interest_usd: number; share_pct: number | null }[];
+  };
+  funding?: {
+    rate_pct: number | null;
+    exchange: string | null;
+    interval_hours: number | null;
+    cross_exchange_avg_pct: number | null;
+    exchange_count?: number;
+  };
+  liquidation?: Record<string, number | undefined>;
+  notes?: string[];
+}
+
+export interface Metrics {
+  total_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe: number;
+  sortino: number;
+  profit_factor: number;
+  win_rate_pct: number;
+  trades: number;
+  avg_r: number;
+  expectancy: number;
+  calmar: number;
+  final_equity: number;
+  starting_equity?: number;
+}
+
+export interface EquityPoint {
+  time: number;
+  equity: number;
+  benchmark?: number;
+}
+
+export interface DrawdownPoint {
+  time: number;
+  drawdown: number;
+  drawdown_pct?: number;
+}
+
+export interface BacktestTrade {
+  id: string;
+  side: Side | string;
+  strategy: string;
+  entry_time: number;
+  exit_time: number;
+  entry: number;
+  exit: number;
+  quantity: number;
+  pnl: number;
+  pnl_pct: number;
+  r_multiple: number;
+  exit_reason: string;
+  fees: number;
+}
+
+export interface BacktestResult {
+  id: string;
+  symbol: string;
+  timeframe: string;
+  metrics: Metrics;
+  equity_curve: EquityPoint[];
+  drawdown_curve: DrawdownPoint[];
+  trades: BacktestTrade[];
+  settings: Record<string, unknown>;
+  data_source: string;
+  signals_generated?: number;
+  warnings?: string[];
+  significance?: SignificanceReport;
+}
+
+export interface SignificanceResult {
+  passed: boolean;
+  metric?: string;
+  observed?: number;
+  null_mean?: number;
+  null_std?: number;
+  z_score?: number;
+  p_value?: number;
+  percentile?: number;
+  alpha?: number;
+  trials?: number;
+  verdict: string;
+  detail?: string;
+}
+
+export interface SignificanceReport {
+  result?: SignificanceResult;
+  null?: Record<string, unknown>;
+  baseline?: string;
+}
+
+export interface ParameterPlateau {
+  samples: number;
+  profitable_ratio: number;
+  flat: boolean;
+  note?: string;
+}
+
+export interface OptimizerResult {
+  id: string;
+  status: 'queued' | 'running' | 'done' | 'failed' | string;
+  progress: number;
+  best: {
+    params: Record<string, number>;
+    score: number;
+    metrics: Metrics;
+    train_score?: number;
+    train_metrics?: Metrics;
+    significance?: SignificanceReport;
+    plateau?: ParameterPlateau;
+  } | null;
+  results: Array<{
+    params: Record<string, number>;
+    score: number;
+    metrics: Metrics;
+    oos_score?: number;
+    oos_trades?: number;
+    oos_metrics?: Metrics;
+    significance?: SignificanceReport;
+    plateau?: ParameterPlateau;
+    eligible?: boolean;
+  }>;
+  data_source?: string;
+  error?: string;
+  note?: string;
+  train_ratio?: number;
+  sampler?: string;
+  significance_enabled?: boolean;
+}
+
+export interface PaperPosition {
+  symbol: string;
+  side: Side | string;
+  quantity: number;
+  entry_price: number;
+  mark_price: number;
+  unrealized_pnl: number;
+  leverage: number;
+  strategy: string;
+}
+
+export interface PaperOrder {
+  id?: string;
+  time?: number;
+  symbol?: string;
+  side?: string;
+  type?: string;
+  quantity?: number;
+  price?: number;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export interface PaperTrade {
+  id?: string;
+  symbol?: string;
+  side?: string;
+  strategy?: string;
+  entry_time?: number;
+  exit_time?: number;
+  entry_price?: number;
+  exit_price?: number;
+  pnl?: number;
+  r_multiple?: number;
+  exit_reason?: string;
+  [key: string]: unknown;
+}
+
+export interface PaperState {
+  running: boolean;
+  mode: string;
+  balance: number;
+  equity: number;
+  unrealized_pnl: number;
+  realized_pnl: number;
+  positions: PaperPosition[];
+  orders: PaperOrder[];
+  trades: PaperTrade[];
+  risk: {
+    daily_pnl: number;
+    daily_loss_limit_pct: number;
+    drawdown_pct: number;
+    exposure_pct: number;
+    kill_switch: boolean;
+  };
+  updated_at: string;
+}
+
+export interface AppSettings {
+  trading: {
+    symbols: string[];
+    default_symbol: string;
+    timeframe: string;
+    risk_per_trade_pct: number;
+    max_leverage: number;
+    max_drawdown_pct: number;
+    daily_loss_limit_pct: number;
+    max_open_positions: number;
+  };
+  strategy: {
+    min_confidence: number;
+    min_rr: number;
+    swing_length: number;
+    equal_level_tolerance_atr: number;
+    order_block_lookback: number;
+    ote_start: number;
+    ote_end: number;
+  };
+  execution: {
+    mode: string;
+    starting_equity: number;
+    fee_bps: number;
+    slippage_bps: number;
+    funding_rate_bps: number;
+    live_trading_enabled: boolean;
+    exchange: string;
+  };
+  data: {
+    provider: string;
+    fallback_synthetic: boolean;
+  };
+}
+
+export const SYMBOLS = [
+  'BTC/USDT:USDT',
+  'ETH/USDT:USDT',
+  'SOL/USDT:USDT',
+  'BNB/USDT:USDT',
+];
+
+export const TIMEFRAMES = ['5m', '15m', '1h', '4h'];

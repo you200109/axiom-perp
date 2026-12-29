@@ -1,0 +1,208 @@
+"""Typed application settings with layered loading (defaults -> user file -> env)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
+
+from .utils import deep_merge
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_ROOT.parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "default.json"
+USER_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.json"
+VAR_DIR = PROJECT_ROOT / "var"
+
+try:  # optional dependency: python-dotenv is listed in requirements.txt
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+except Exception:  # pragma: no cover - missing dotenv simply means env vars come from the shell
+    pass
+
+
+class TradingConfig(BaseModel):
+    """Universe, sizing and portfolio-level limits."""
+
+    symbols: list[str] = Field(default_factory=lambda: ["BTC/USDT:USDT"])
+    default_symbol: str = "BTC/USDT:USDT"
+    timeframe: str = "15m"
+    risk_per_trade_pct: float = 1.0
+    max_leverage: float = 3.0
+    max_drawdown_pct: float = 15.0
+    daily_loss_limit_pct: float = 3.0
+    max_open_positions: int = 1
+
+    @field_validator("risk_per_trade_pct")
+    @classmethod
+    def _check_risk(cls, value: float) -> float:
+        if not 0 < value <= 100:
+            raise ValueError("risk_per_trade_pct must be in (0, 100]")
+        return value
+
+    @field_validator("max_leverage")
+    @classmethod
+    def _check_leverage(cls, value: float) -> float:
+        if not 1 <= value <= 125:
+            raise ValueError("max_leverage must be within [1, 125]")
+        return value
+
+
+class StrategyConfig(BaseModel):
+    """SMC strategy detection thresholds and filters."""
+
+    min_confidence: float = 68.0
+    min_rr: float = 1.8
+    target_rr: float = 2.5
+    swing_length: int = 3
+    equal_level_tolerance_atr: float = 0.15
+    order_block_lookback: int = 12
+    ote_start: float = 0.618
+    ote_end: float = 0.79
+    max_hold_bars: int = 96
+    stop_buffer_atr: float = 0.18
+    break_even_after_r: float = 1.0
+    sweep_lookback: int = 6
+    signal_cooldown_bars: int = 6
+    ote_max_age_bars: int = 72
+    enabled_strategies: list[str] = Field(
+        default_factory=lambda: ["pb", "ifvg", "smc", "ote"]
+    )
+
+    @field_validator("min_confidence")
+    @classmethod
+    def _check_confidence(cls, value: float) -> float:
+        if not 0 <= value <= 100:
+            raise ValueError("min_confidence must be within [0, 100]")
+        return value
+
+    @field_validator("swing_length")
+    @classmethod
+    def _check_swing(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("swing_length must be >= 1")
+        return value
+
+
+class ExecutionConfig(BaseModel):
+    """Broker behaviour and cost model."""
+
+    mode: str = "paper"
+    starting_equity: float = 10000.0
+    fee_bps: float = 4.0
+    slippage_bps: float = 1.5
+    funding_rate_bps: float = 1.0
+    funding_interval_bars: int = 32
+    live_trading_enabled: bool = False
+    exchange: str = "gate"
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, value: str) -> str:
+        allowed = {"paper", "live"}
+        if value not in allowed:
+            raise ValueError(f"mode must be one of {sorted(allowed)}")
+        return value
+
+    @field_validator("starting_equity")
+    @classmethod
+    def _check_equity(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("starting_equity must be positive")
+        return value
+
+
+class DataConfig(BaseModel):
+    """Market data sourcing and fallback policy."""
+
+    provider: str = "auto"
+    fallback_synthetic: bool = True
+    request_timeout_seconds: float = 8.0
+    cache_ttl_seconds: float = 8.0
+
+
+class PaperConfig(BaseModel):
+    """Live paper-trading desk behaviour."""
+
+    tick_seconds: float = 15.0
+    confidence_buffer: float = 0.0
+    symbol: str = "BTC/USDT:USDT"
+    timeframe: str = "15m"
+    auto_start: bool = True
+
+
+class EvolutionConfig(BaseModel):
+    """Self-iteration loop configuration."""
+
+    enabled: bool = False
+    interval_minutes: int = 240
+    trials: int = 24
+    limit: int = 1400
+    timeframe: str = "1h"
+    symbol: str = "BTC/USDT:USDT"
+    min_oos_trades: int = 8
+    min_oos_sharpe: float = 0.0
+    min_oos_return_pct: float = -2.0
+
+
+class Settings(BaseModel):
+    """Root settings document."""
+
+    trading: TradingConfig = Field(default_factory=TradingConfig)
+    strategy: StrategyConfig = Field(default_factory=StrategyConfig)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    data: DataConfig = Field(default_factory=DataConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
+    evolution: EvolutionConfig = Field(default_factory=EvolutionConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready representation."""
+        return self.model_dump(mode="json")
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def default_settings() -> Settings:
+    """Settings built from ``config/default.json``."""
+    return Settings.model_validate(_read_json(DEFAULT_CONFIG_PATH))
+
+
+def load_settings(path: Path | None = None) -> Settings:
+    """Load settings: defaults merged with the user file and environment overrides."""
+    merged = deep_merge(default_settings().to_dict(), _read_json(USER_CONFIG_PATH if path is None else path))
+    settings = Settings.model_validate(merged)
+
+    # Environment can only ever *tighten* live execution - it can never turn it on alone.
+    if os.getenv("AXIOM_ENABLE_LIVE", "").lower() in {"1", "true", "yes"}:
+        settings.execution.live_trading_enabled = settings.execution.live_trading_enabled
+    return settings
+
+
+def save_settings(patch: dict[str, Any], path: Path | None = None) -> Settings:
+    """Merge ``patch`` into the persisted user settings file and return the result."""
+    target = USER_CONFIG_PATH if path is None else path
+    current = _read_json(target)
+    merged = deep_merge(current, patch)
+    Settings.model_validate(merged)  # validate before persisting
+    from .utils import atomic_write_json
+
+    atomic_write_json(target, merged)
+    return load_settings(target)
+
+
+def live_trading_allowed(settings: Settings) -> bool:
+    """Live orders need both the setting and the process-level env switch."""
+    env_flag = os.getenv("AXIOM_ENABLE_LIVE", "").lower() in {"1", "true", "yes"}
+    return bool(settings.execution.live_trading_enabled and env_flag)
+

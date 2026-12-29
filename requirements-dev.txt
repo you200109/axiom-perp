@@ -1,0 +1,37 @@
+# 开发/测试依赖：先安装 -r requirements.txt，再安装本文件
+-r requirements.txt
+
+# pyproject.toml [project.optional-dependencies].dev
+pytest==8.4.2
+pytest-cov==6.3.0
+pytest-asyncio==1.1.0
+smartmoneyconcepts==0.0.27
+quantstats==0.0.86
+
+# 静态检查（CI 可选步骤）
+ruff==0.14.14
+
+# quantstats / smartmoneyconcepts 的传递依赖锁定
+beautifulsoup4==4.15.0
+contourpy==1.4.0
+curl_cffi==0.17.1
+cycler==0.12.1
+fonttools==4.69.1
+iniconfig==2.3.1
+kiwisolver==1.5.1
+llvmlite==0.50.0
+lxml==6.2.1
+matplotlib==3.11.2
+numba==0.68.1
+peewee==4.5.5
+pillow==13.0.0
+platformdirs==4.16.0
+pluggy==1.7.0
+protobuf==7.37.1
+pygments==2.21.1
+pyparsing==3.3.4
+seaborn==0.13.2
+soupsieve==4.1.6
+tabulate==0.10.0
+yfinance==1.9.0
+coverage==7.18.1
