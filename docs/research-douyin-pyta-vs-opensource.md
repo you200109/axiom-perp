@@ -117,12 +117,12 @@ AXIOM 目前做的是 **SMC 结构分析**（订单块、FVG、结构突破、OT
 
 ### 可落地的增量（按性价比排序）
 
-1. **【高性价比】加成交量分布（Volume Profile）** — 纯 K 线数据就能算，无需新数据源。用 OHLCV 近似 POC/VAH/VAL，直接补上"价值区域"概念。参考 `srl-python-indicators` 的实现。
-2. **【高性价比】加累积 delta 近似** — 用 `close` 在 bar 内的位置 + volume 估算主动买卖方向（tick rule 近似）。误差可接受，用来做背离信号。
+1. **【高性价比】加成交量分布（Volume Profile）** — ✅ 已落地：`analysis/volume_profile.py` 的 `VolumeProfileCalculator` 用 OHLCV 近似 POC/VAH/VAL（`vp_lookback=96`、`vp_bins=32`、`vp_value_area_pct=0.70`），引擎输出 `volume_profile` 与滚动序列，仪表盘叠加价值区与 POC/VAH/VAL 价格线。
+2. **【高性价比】加累积 delta 近似** — ✅ 已落地：`bar_delta` / `cumulative_delta`（close 在 bar 内位置 + volume），`DeltaDivergenceTracker` 在已确认摆动点上检测看涨/看跌背离并输出强度；仪表盘叠加背离标记与累计 Delta。
 3. **【中】接订单簿深度** — Gate/Binance 都有 REST + WS 深度接口，ccxt 已封装 `fetch_order_book`。可做流动性墙识别、大单挂撤监测。参考 `LiquidityMapperFast` 的热力图算法。
 4. **【中】GEX 卡片** — 接 Binance 欧式期权公开数据算 BTC/ETH 的 dealer GEX 与 gamma flip 位，作为**风控上下文**（正 gamma 时减小仓位、负 gamma 时放宽止盈）。参考 `gammagrid`。
 5. **【低】足迹图** — 需要逐笔成交（aggTrades）+ 高频存储，工程量大。建议先用 1m OHLCV 做近似，验证信号有效性再投入。
-6. **【必做】把"随机对照显著性检验"扩展到新因子** — AXIOM 已有的 `POST /api/validate` 正是对抗这类"看着像有 edge"的武器。任何新加的信号（POC、delta 背离、GEX）都必须过这个闸门，否则不许上。
+6. **【必做】把"随机对照显著性检验"扩展到新因子** — ✅ 已落地：`vp` 策略族（POC 收复 + Delta 背离，默认关闭、需在 `enabled_strategies` 显式启用）与既有策略共用同一随机入场对照，`POST /api/validate`（如 `{"config": {"enabled_strategies": ["vp"]}}`）与 `POST /api/backtest` 可直接检验。**结论以闸门输出为准：未通过显著性检验（p ≥ alpha 或未达第 95 百分位）前不得视为具备 edge。** 任何后续新信号（GEX 等）也必须过这个闸门，否则不许上。
 
 ### 明确不建议做的
 - ❌ 不要试图"复制做市商优势"——那需要撮合返佣、库存管理、微秒级延迟，零售环境不可能

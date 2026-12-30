@@ -72,11 +72,72 @@ export interface PremiumDiscount {
   range_low: number;
 }
 
+export interface VolumeProfileRow {
+  low: number;
+  high: number;
+  mid: number;
+  volume: number;
+  share: number;
+  in_value_area: boolean;
+  poc: boolean;
+}
+
+export interface VolumeProfilePoint {
+  time: number;
+  poc: number;
+  vah: number;
+  val: number;
+}
+
+export interface VolumeProfileOverlay {
+  available: boolean;
+  poc: number;
+  vah: number;
+  val: number;
+  low?: number;
+  high?: number;
+  lookback?: number;
+  bins?: number;
+  start_time?: number;
+  end_time?: number;
+  total_volume?: number;
+  value_area_pct?: number;
+  value_area_share?: number;
+  position?: 'above' | 'below' | 'inside' | 'unknown' | string;
+  rows: VolumeProfileRow[];
+  series: VolumeProfilePoint[];
+}
+
+export interface DeltaPoint {
+  time: number;
+  delta: number;
+  cumulative: number;
+}
+
+export interface DeltaDivergence {
+  time: number;
+  side: 'bullish' | 'bearish' | string;
+  price: number;
+  prev_price: number;
+  pivot_time: number;
+  pivot_index: number;
+  strength: number;
+}
+
+export interface DeltaOverlay {
+  available: boolean;
+  series: DeltaPoint[];
+  last: number;
+  cumulative: number;
+  divergences: DeltaDivergence[];
+  latest_divergence: DeltaDivergence | null;
+}
+
 export interface Signal {
   id: string;
   time: number;
   side: Side | string;
-  strategy: 'pb' | 'ifvg' | 'smc' | 'ote' | string;
+  strategy: 'pb' | 'ifvg' | 'smc' | 'ote' | 'vp' | string;
   entry: number;
   stop: number;
   take_profit: number;
@@ -99,6 +160,12 @@ export interface DashboardStats {
   regime: string;
   equilibrium: number;
   liquidity_bias: string;
+  poc?: number;
+  vah?: number;
+  val?: number;
+  value_position?: string;
+  delta_last?: number;
+  delta_cumulative?: number;
   forming_bar?: number[] | null;
   mark_price?: number;
   funding_rate?: number;
@@ -120,6 +187,8 @@ export interface DashboardData {
     liquidity: LiquidityLevel[];
     ote: OteZone;
     premium_discount: PremiumDiscount;
+    volume_profile?: VolumeProfileOverlay;
+    delta?: DeltaOverlay;
   };
   signals: Signal[];
   market_notes: string[];

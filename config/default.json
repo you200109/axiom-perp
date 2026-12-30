@@ -27,6 +27,11 @@
     "stop_buffer_atr": 0.18,
     "break_even_after_r": 1.0,
     "sweep_lookback": 6,
+    "vp_lookback": 96,
+    "vp_bins": 32,
+    "vp_value_area_pct": 0.7,
+    "vp_divergence_min_strength": 0.05,
+    "vp_structure_lookback": 6,
     "enabled_strategies": [
       "pb",
       "ifvg",

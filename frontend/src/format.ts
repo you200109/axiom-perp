@@ -76,6 +76,7 @@ export function strategyLabel(strategy: string): string {
     ifvg: 'IFVG · 失衡反转',
     smc: 'SMC · 结构订单块',
     ote: 'OTE · 黄金回撤',
+    vp: 'VP · 量价分布',
   };
   return labels[strategy.toLowerCase()] ?? '其他策略';
 }
@@ -86,8 +87,24 @@ export function strategyShort(strategy: string): string {
     ifvg: 'IFVG',
     smc: 'SMC',
     ote: 'OTE',
+    vp: 'VP',
   };
   return labels[strategy.toLowerCase()] ?? '其他';
+}
+
+export function valuePositionLabel(value: string): string {
+  const labels: Record<string, string> = {
+    above: '价值区上方',
+    below: '价值区下方',
+    inside: '价值区内',
+  };
+  return labels[value] ?? '价值区未知';
+}
+
+export function divergenceSideLabel(value: string): string {
+  if (value === 'bullish') return '看涨背离';
+  if (value === 'bearish') return '看跌背离';
+  return 'Delta 背离';
 }
 
 export function liquidityBiasLabel(value: string): string {
@@ -208,6 +225,11 @@ export function parameterLabel(key: string): string {
     sweep_lookback: '扫流动性回看',
     signal_cooldown_bars: '信号冷却 K 线',
     ote_max_age_bars: 'OTE 最大有效 K 线',
+    vp_lookback: '成交量分布回看 K 线',
+    vp_bins: '成交量分布价格档数',
+    vp_value_area_pct: '价值区成交量占比',
+    vp_divergence_min_strength: 'Delta 背离最小强度',
+    vp_structure_lookback: 'VP 结构确认回看',
   };
   return labels[key] ?? '其他参数';
 }
