@@ -7,6 +7,7 @@ backtester can replay history bar-by-bar without leaking future information.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -15,8 +16,25 @@ import pandas as pd
 from ..config import StrategyConfig
 from ..utils import safe_div, timeframe_to_ms
 from .indicators import ema, pivot_candidates, wilder_atr
-from .models import FVG, LiquidityLevel, OTEZone, OrderBlock, Signal, StructureEvent, Swing
+from .models import (
+    FVG,
+    DeltaDivergence,
+    LiquidityLevel,
+    OTEZone,
+    OrderBlock,
+    Signal,
+    StructureEvent,
+    Swing,
+    VolumeProfile,
+    VolumeProfilePoint,
+)
 from .structure import StructureTracker
+from .volume_profile import (
+    DeltaDivergenceTracker,
+    VolumeProfileCalculator,
+    bar_delta,
+    cumulative_delta,
+)
 from .zones import FVGTracker, LiquidityTracker, OTECalculator, OrderBlockTracker
 
 CONFIDENCE_WEIGHTS = {
@@ -30,6 +48,9 @@ CONFIDENCE_WEIGHTS = {
     "volume": 6.0,
     "premium_discount": 6.0,
     "rr": 4.0,
+    "delta_divergence": 20.0,
+    "volume_profile": 18.0,
+    "delta_confirmation": 10.0,
 }
 
 STRATEGY_BASE_CONFIDENCE = {
@@ -37,6 +58,7 @@ STRATEGY_BASE_CONFIDENCE = {
     "ifvg": 28.0,
     "ote": 26.0,
     "pb": 24.0,
+    "vp": 30.0,
 }
 
 STRATEGY_LABELS = {
@@ -44,6 +66,7 @@ STRATEGY_LABELS = {
     "ifvg": "IFVG 反转",
     "ote": "OTE 回调",
     "pb": "PB 回踩突破",
+    "vp": "量价分布 VP",
 }
 
 
@@ -69,6 +92,11 @@ class Analysis:
     atr_series: np.ndarray = field(default_factory=lambda: np.zeros(0))
     ema_fast: np.ndarray = field(default_factory=lambda: np.zeros(0))
     ema_slow: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    volume_profile: VolumeProfile | None = None
+    volume_profile_series: list[VolumeProfilePoint] = field(default_factory=list)
+    delta_series: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    cumulative_delta: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    delta_divergences: list[DeltaDivergence] = field(default_factory=list)
 
     @property
     def last_index(self) -> int:
@@ -206,6 +234,17 @@ class SMCEngine:
         ema_slow = ema(close, 55)
         avg_volume = np.convolve(volume, np.ones(20) / 20.0, mode="full")
         avg_volume[:19] = volume[0]
+        deltas = bar_delta(high, low, close, volume)
+        cvd = cumulative_delta(deltas)
+        profile_calc = VolumeProfileCalculator(
+            lookback=self.config.vp_lookback,
+            bins=self.config.vp_bins,
+            value_area_pct=self.config.vp_value_area_pct,
+        )
+        divergence_tracker = DeltaDivergenceTracker(
+            min_strength=self.config.vp_divergence_min_strength
+        )
+        profile_series: list[VolumeProfilePoint] = []
 
         left = max(1, int(self.config.swing_length))
         right = left
@@ -238,6 +277,7 @@ class SMCEngine:
             buffer = self.config.stop_buffer_atr * atr_value
 
             confirmed = pivot_by_confirm.get(index)
+            divergence: DeltaDivergence | None = None
             if confirmed is not None:
                 kind, pivot_index = confirmed
                 swing = Swing(
@@ -250,6 +290,14 @@ class SMCEngine:
                 structure.add_swing(swing)
                 liquidity.set_tolerance(self.config.equal_level_tolerance_atr)
                 liquidity.add_swing(swing, atr_value)
+                divergence = divergence_tracker.add_swing(
+                    kind=kind,
+                    pivot_index=pivot_index,
+                    confirmed_index=index,
+                    price=swing.price,
+                    ts=bar_ts,
+                    cvd=cvd,
+                )
 
                 if kind == "high":
                     prior_low = self._last_swing_of_kind(structure.swings[:-1], "low")
@@ -307,6 +355,21 @@ class SMCEngine:
             ob_tracker.update(index, bar_high, bar_low)
             liquidity.update(index, bar_ts, bar_high, bar_low, bar_close)
 
+            profile = profile_calc.snapshot(
+                index, ts, high, low, close, volume, with_rows=False
+            )
+            if profile is not None:
+                profile_series.append(
+                    VolumeProfilePoint(
+                        index=index,
+                        ts=bar_ts,
+                        poc=profile.poc,
+                        vah=profile.vah,
+                        val=profile.val,
+                        total_volume=profile.total_volume,
+                    )
+                )
+
             signal = self._evaluate_setups(
                 index=index,
                 ts=bar_ts,
@@ -314,9 +377,13 @@ class SMCEngine:
                 low=bar_low,
                 close=bar_close,
                 open_=bar_open,
+                prev_close=float(close[index - 1]) if index > 0 else bar_close,
                 atr=atr_value,
                 buffer=buffer,
                 volume_ratio=safe_div(float(volume[index]), float(avg_volume[index]), 1.0),
+                delta=float(deltas[index]),
+                profile=profile,
+                divergence=divergence,
                 ema_fast=float(ema_fast[index]),
                 ema_slow=float(ema_slow[index]),
                 structure=structure,
@@ -356,6 +423,13 @@ class SMCEngine:
         analysis.atr_series = atr
         analysis.ema_fast = ema_fast
         analysis.ema_slow = ema_slow
+        analysis.volume_profile = profile_calc.snapshot(
+            total - 1, ts, high, low, close, volume, with_rows=True
+        )
+        analysis.volume_profile_series = profile_series
+        analysis.delta_series = deltas
+        analysis.cumulative_delta = cvd
+        analysis.delta_divergences = divergence_tracker.divergences
         analysis.premium_discount = self._premium_discount(structure, close)
         analysis.stats = self._compute_stats(
             analysis, close, high, low, volume, atr, ema_fast, ema_slow, structure
@@ -373,9 +447,13 @@ class SMCEngine:
         low: float,
         close: float,
         open_: float,
+        prev_close: float,
         atr: float,
         buffer: float,
         volume_ratio: float,
+        delta: float,
+        profile: VolumeProfile | None,
+        divergence: DeltaDivergence | None,
         ema_fast: float,
         ema_slow: float,
         structure: StructureTracker,
@@ -458,6 +536,27 @@ class SMCEngine:
                     bullish_bias=bullish_bias,
                     bearish_bias=bearish_bias,
                     volume_ratio=volume_ratio,
+                )
+            )
+        if "vp" in enabled:
+            candidates.extend(
+                self._vp_setup(
+                    index=index,
+                    ts=ts,
+                    open_=open_,
+                    high=high,
+                    low=low,
+                    close=close,
+                    prev_close=prev_close,
+                    atr=atr,
+                    buffer=buffer,
+                    volume_ratio=volume_ratio,
+                    delta=delta,
+                    profile=profile,
+                    divergence=divergence,
+                    structure=structure,
+                    bullish_bias=bullish_bias,
+                    bearish_bias=bearish_bias,
                 )
             )
         if not candidates:
@@ -773,6 +872,189 @@ class SMCEngine:
                 out.append(signal)
         return out
 
+    def _vp_setup(
+        self,
+        *,
+        index: int,
+        ts: int,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        prev_close: float,
+        atr: float,
+        buffer: float,
+        volume_ratio: float,
+        delta: float,
+        profile: VolumeProfile | None,
+        divergence: DeltaDivergence | None,
+        structure: StructureTracker,
+        bullish_bias: bool,
+        bearish_bias: bool,
+    ) -> list[Signal]:
+        """Volume Profile + cumulative-delta setups (opt-in ``vp`` strategy family).
+
+        Two patterns are scored:
+
+        * **Delta divergence at a discount/premium** - a regular divergence between
+          price pivots and cumulative delta that is confirmed on this bar while
+          price trades below the rolling POC (bullish) or above it (bearish), and
+          the confirmation bar closes in the trade direction.
+        * **POC reclaim** - close crosses the rolling POC back in the EMA-trend
+          direction with the bar's delta agreeing, while still inside the value
+          area (POC-VAH for longs, VAL-POC for shorts).
+        """
+        out: list[Signal] = []
+        if profile is None or profile.poc <= 0:
+            return out
+        poc = float(profile.poc)
+        vah = float(profile.vah)
+        val = float(profile.val)
+        choch_window = max(0, int(self.config.vp_structure_lookback))
+        base_meta = {"poc": round(poc, 8), "vah": round(vah, 8), "val": round(val, 8)}
+
+        # (A) Regular delta divergence confirmed on this bar at a discount / premium.
+        if divergence is not None and divergence.index == index:
+            recent_choch = any(
+                event.kind == "CHoCH"
+                and event.side == divergence.side
+                and 0 <= index - event.index <= choch_window
+                for event in structure.events
+            )
+            if divergence.side == "bullish" and close <= poc and close >= open_:
+                reasons = [
+                    f"看涨 Delta 背离：价格更低低点 {divergence.prev_price:.2f}→{divergence.price:.2f}，"
+                    "累计 Delta 抬高",
+                    f"背离强度 {divergence.strength:.2f}，收盘位于成交量分布 POC {poc:.2f} 下方（折价）",
+                ]
+                factors = ["delta_divergence", "volume_profile"]
+                if delta > 0:
+                    factors.append("delta_confirmation")
+                    reasons.append("确认 K 线 Delta 为正，买盘回流")
+                if volume_ratio > 1.15:
+                    factors.append("volume")
+                    reasons.append("确认 K 线放量")
+                if recent_choch:
+                    factors.append("structure_choch")
+                    reasons.append("近期出现看涨 CHoCH 结构反转")
+                signal = self._build_signal(
+                    index=index,
+                    ts=ts,
+                    side="long",
+                    strategy="vp",
+                    entry=close,
+                    stop=min(divergence.price, low) - buffer,
+                    reasons=reasons,
+                    factors=factors,
+                    meta={
+                        **base_meta,
+                        "setup": "delta_divergence",
+                        "divergence": divergence.side,
+                        "pivot_index": divergence.pivot_index,
+                        "prev_pivot_index": divergence.prev_pivot_index,
+                        "strength": round(divergence.strength, 4),
+                    },
+                )
+                if signal is not None:
+                    out.append(signal)
+            elif divergence.side == "bearish" and close >= poc and close <= open_:
+                reasons = [
+                    f"看跌 Delta 背离：价格更高高点 {divergence.prev_price:.2f}→{divergence.price:.2f}，"
+                    "累计 Delta 走低",
+                    f"背离强度 {divergence.strength:.2f}，收盘位于成交量分布 POC {poc:.2f} 上方（溢价）",
+                ]
+                factors = ["delta_divergence", "volume_profile"]
+                if delta < 0:
+                    factors.append("delta_confirmation")
+                    reasons.append("确认 K 线 Delta 为负，卖盘接管")
+                if volume_ratio > 1.15:
+                    factors.append("volume")
+                    reasons.append("确认 K 线放量")
+                if recent_choch:
+                    factors.append("structure_choch")
+                    reasons.append("近期出现看跌 CHoCH 结构反转")
+                signal = self._build_signal(
+                    index=index,
+                    ts=ts,
+                    side="short",
+                    strategy="vp",
+                    entry=close,
+                    stop=max(divergence.price, high) + buffer,
+                    reasons=reasons,
+                    factors=factors,
+                    meta={
+                        **base_meta,
+                        "setup": "delta_divergence",
+                        "divergence": divergence.side,
+                        "pivot_index": divergence.pivot_index,
+                        "prev_pivot_index": divergence.prev_pivot_index,
+                        "strength": round(divergence.strength, 4),
+                    },
+                )
+                if signal is not None:
+                    out.append(signal)
+
+        # (B) POC reclaim / rejection in the EMA-trend direction.
+        if (
+            prev_close < poc <= close
+            and close > open_
+            and delta > 0
+            and bullish_bias
+            and close <= vah
+        ):
+            reasons = [
+                f"收盘重新站上成交量分布 POC {poc:.2f}（前收 {prev_close:.2f}）",
+                "当根 K 线 Delta 为正，买方夺回控制权",
+                "均线趋势偏多，POC 上方价值区（POC-VAH）内回补",
+            ]
+            factors = ["volume_profile", "delta_confirmation", "trend_alignment"]
+            if volume_ratio > 1.15:
+                factors.append("volume")
+                reasons.append("放量确认")
+            signal = self._build_signal(
+                index=index,
+                ts=ts,
+                side="long",
+                strategy="vp",
+                entry=close,
+                stop=min(low, poc) - buffer,
+                reasons=reasons,
+                factors=factors,
+                meta={**base_meta, "setup": "poc_reclaim"},
+            )
+            if signal is not None:
+                out.append(signal)
+        elif (
+            prev_close > poc >= close
+            and close < open_
+            and delta < 0
+            and bearish_bias
+            and close >= val
+        ):
+            reasons = [
+                f"收盘重新跌破成交量分布 POC {poc:.2f}（前收 {prev_close:.2f}）",
+                "当根 K 线 Delta 为负，卖方夺回控制权",
+                "均线趋势偏空，POC 下方价值区（VAL-POC）内回落",
+            ]
+            factors = ["volume_profile", "delta_confirmation", "trend_alignment"]
+            if volume_ratio > 1.15:
+                factors.append("volume")
+                reasons.append("放量确认")
+            signal = self._build_signal(
+                index=index,
+                ts=ts,
+                side="short",
+                strategy="vp",
+                entry=close,
+                stop=max(high, poc) + buffer,
+                reasons=reasons,
+                factors=factors,
+                meta={**base_meta, "setup": "poc_reclaim"},
+            )
+            if signal is not None:
+                out.append(signal)
+        return out
+
     # ------------------------------------------------------------------ context
     def _premium_discount(
         self, structure: StructureTracker, close: np.ndarray
@@ -810,6 +1092,12 @@ class SMCEngine:
             "regime": "unknown",
             "equilibrium": 0.0,
             "liquidity_bias": "unknown",
+            "poc": 0.0,
+            "vah": 0.0,
+            "val": 0.0,
+            "value_position": "unknown",
+            "delta_last": 0.0,
+            "delta_cumulative": 0.0,
         }
 
     def _compute_stats(
@@ -888,6 +1176,17 @@ class SMCEngine:
         else:
             liquidity_bias = "balanced"
 
+        profile = analysis.volume_profile
+        if profile is not None and profile.poc > 0:
+            if price > profile.vah:
+                value_position = "above"
+            elif price < profile.val:
+                value_position = "below"
+            else:
+                value_position = "inside"
+        else:
+            value_position = "unknown"
+
         return {
             "price": price,
             "change_pct": change_pct,
@@ -903,6 +1202,14 @@ class SMCEngine:
             "ema_fast": fast,
             "ema_slow": slow,
             "structure_trend": structure.trend,
+            "poc": float(profile.poc) if profile is not None else 0.0,
+            "vah": float(profile.vah) if profile is not None else 0.0,
+            "val": float(profile.val) if profile is not None else 0.0,
+            "value_position": value_position,
+            "delta_last": float(analysis.delta_series[-1]) if len(analysis.delta_series) else 0.0,
+            "delta_cumulative": float(analysis.cumulative_delta[-1])
+            if len(analysis.cumulative_delta)
+            else 0.0,
         }
 
     def _build_notes(self, analysis: Analysis, structure: StructureTracker) -> list[str]:
@@ -934,12 +1241,35 @@ class SMCEngine:
             f"（{'偏多' if bias >= 60 else '偏空' if bias <= 40 else '中性'}），"
             f"市场状态：{'趋势' if stats.get('regime') == 'trending' else '震荡'}。"
         )
+        profile = analysis.volume_profile
+        if profile is not None and profile.poc > 0:
+            position_text = {
+                "above": "价值区上方（溢价）",
+                "below": "价值区下方（折价）",
+                "inside": "价值区内",
+            }.get(str(stats.get("value_position")), "价值区附近")
+            notes.append(
+                f"成交量分布（近 {profile.lookback} 根 K 线，OHLCV 近似）：POC {profile.poc:.2f}，"
+                f"价值区 VAL {profile.val:.2f} - VAH {profile.vah:.2f}，现价位于{position_text}。"
+            )
         if analysis.sweeps:
             last = analysis.sweeps[-1]
             direction = "扫除上方流动性" if last["side"] == "bearish" else "扫除下方流动性"
             notes.append(f"最近一次{direction}（{last['kind']}，{last['touches']} 次触达）。")
+        if analysis.delta_divergences:
+            last_div = analysis.delta_divergences[-1]
+            div_text = (
+                "看涨背离（价格更低低点、累计 Delta 抬高）"
+                if last_div.side == "bullish"
+                else "看跌背离（价格更高高点、累计 Delta 走低）"
+            )
+            when = datetime.fromtimestamp(
+                last_div.ts / 1000, tz=timezone(timedelta(hours=8))
+            ).strftime("%m-%d %H:%M")
+            notes.append(
+                f"最近 Delta 背离：{div_text}，确认于 {when}，强度 {last_div.strength:.2f}。"
+            )
         if structure.events:
-            from datetime import datetime, timezone, timedelta
             last_event = structure.events[-1]
             when = datetime.fromtimestamp(last_event.ts / 1000, tz=timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
             kind_cn = {"BOS": "顺势突破 BOS", "CHoCH": "结构反转 CHoCH"}.get(last_event.kind, last_event.kind)

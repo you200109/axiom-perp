@@ -1196,6 +1196,17 @@ code,
   border-style: dashed;
 }
 
+.legend-swatch.vp {
+  background: rgba(84, 184, 216, 0.18);
+  border: 1px solid #54b8d8;
+}
+
+.legend-swatch.delta {
+  background: transparent;
+  border: 1px solid #54b8d8;
+  border-radius: 50%;
+}
+
 .signals-card {
   display: flex;
   flex-direction: column;
@@ -2024,6 +2035,8 @@ code,
 .matrix-icon.liquidity { background: var(--blue-soft); color: var(--blue); }
 .matrix-icon.range { background: rgba(245, 196, 81, 0.12); color: var(--amber); }
 .matrix-icon.ote { background: rgba(255, 92, 92, 0.12); color: var(--red); }
+.matrix-icon.vp { background: rgba(84, 184, 216, 0.14); color: #54b8d8; }
+.matrix-icon.delta { background: rgba(84, 184, 216, 0.10); color: #54b8d8; }
 
 .lower-grid {
   display: grid;

@@ -69,6 +69,11 @@ class StrategyConfig(BaseModel):
     sweep_lookback: int = 6
     signal_cooldown_bars: int = 6
     ote_max_age_bars: int = 72
+    vp_lookback: int = 96
+    vp_bins: int = 32
+    vp_value_area_pct: float = 0.70
+    vp_divergence_min_strength: float = 0.05
+    vp_structure_lookback: int = 6
     enabled_strategies: list[str] = Field(
         default_factory=lambda: ["pb", "ifvg", "smc", "ote"]
     )
@@ -85,6 +90,41 @@ class StrategyConfig(BaseModel):
     def _check_swing(cls, value: int) -> int:
         if value < 1:
             raise ValueError("swing_length must be >= 1")
+        return value
+
+    @field_validator("vp_lookback")
+    @classmethod
+    def _check_vp_lookback(cls, value: int) -> int:
+        if value < 4:
+            raise ValueError("vp_lookback must be >= 4")
+        return value
+
+    @field_validator("vp_bins")
+    @classmethod
+    def _check_vp_bins(cls, value: int) -> int:
+        if not 4 <= value <= 256:
+            raise ValueError("vp_bins must be within [4, 256]")
+        return value
+
+    @field_validator("vp_value_area_pct")
+    @classmethod
+    def _check_vp_value_area(cls, value: float) -> float:
+        if not 0.2 <= value <= 0.95:
+            raise ValueError("vp_value_area_pct must be within [0.2, 0.95]")
+        return value
+
+    @field_validator("vp_divergence_min_strength")
+    @classmethod
+    def _check_vp_divergence(cls, value: float) -> float:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("vp_divergence_min_strength must be within [0, 1]")
+        return value
+
+    @field_validator("vp_structure_lookback")
+    @classmethod
+    def _check_vp_structure(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("vp_structure_lookback must be >= 0")
         return value
 
 

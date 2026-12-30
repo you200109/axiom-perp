@@ -122,6 +122,77 @@ class OTEZone:
 
 
 @dataclass(slots=True)
+class VolumeProfileRow:
+    """One price bin of a volume profile."""
+
+    low: float
+    high: float
+    mid: float
+    volume: float
+    share: float = 0.0
+    in_value_area: bool = False
+    poc: bool = False
+
+
+@dataclass(slots=True)
+class VolumeProfile:
+    """Rolling volume-at-price snapshot known at bar ``index`` (causal).
+
+    ``poc`` is the centre of the highest-volume bin; ``vah``/``val`` bound the
+    value area (the contiguous set of bins around the POC that holds
+    ``value_area_pct`` of the window volume).
+    """
+
+    index: int
+    ts: int
+    lookback: int
+    bins: int
+    start_ts: int
+    low: float
+    high: float
+    poc: float
+    vah: float
+    val: float
+    total_volume: float
+    value_area_volume: float
+    value_area_pct: float
+    value_area_share: float = 0.0
+    rows: list[VolumeProfileRow] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class VolumeProfilePoint:
+    """Light per-bar history of the rolling profile (chart series)."""
+
+    index: int
+    ts: int
+    poc: float
+    vah: float
+    val: float
+    total_volume: float = 0.0
+
+
+@dataclass(slots=True)
+class DeltaDivergence:
+    """Regular divergence between price pivots and cumulative delta.
+
+    ``index``/``ts`` are the bar at which the pivot was confirmed - the divergence
+    only becomes knowable once the swing is confirmed, never at the pivot itself.
+    """
+
+    index: int
+    ts: int
+    side: str  # "bullish" (price LL, delta HL) | "bearish" (price HH, delta LH)
+    price: float
+    prev_price: float
+    pivot_index: int
+    prev_pivot_index: int
+    cvd: float
+    prev_cvd: float
+    strength: float = 0.0
+
+
+@dataclass(slots=True)
 class Signal:
     """A trade setup emitted by the engine."""
 

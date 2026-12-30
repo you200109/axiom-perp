@@ -53,6 +53,7 @@ STRATEGY_NAMES = {
     "ifvg": "IFVG 反转",
     "smc": "SMC 结构反转",
     "ote": "OTE 黄金回调",
+    "vp": "量价分布 VP",
 }
 
 
@@ -338,11 +339,115 @@ def dashboard_payload(
                 "range_low": round(float(premium.get("range_low", 0.0)), 8),
                 "zone": premium.get("zone", "unknown"),
             },
+            "volume_profile": _volume_profile_overlay(
+                analysis, float(stats.get("price", 0.0) or 0.0)
+            ),
+            "delta": _delta_overlay(analysis),
         },
         "signals": signal_items,
         "direction": direction,
         "live_candle": forming_bar,
         "market_notes": list(analysis.notes),
+    }
+
+
+def _volume_profile_overlay(analysis: Analysis, price: float) -> dict[str, Any]:
+    """Rolling OHLCV volume profile (POC / VAH / VAL) for the chart."""
+    profile = analysis.volume_profile
+    if profile is None or profile.poc <= 0:
+        return {
+            "available": False,
+            "poc": 0.0,
+            "vah": 0.0,
+            "val": 0.0,
+            "position": "unknown",
+            "rows": [],
+            "series": [],
+        }
+    if price > profile.vah:
+        position = "above"
+    elif price < profile.val:
+        position = "below"
+    else:
+        position = "inside"
+    return {
+        "available": True,
+        "poc": round(float(profile.poc), 8),
+        "vah": round(float(profile.vah), 8),
+        "val": round(float(profile.val), 8),
+        "low": round(float(profile.low), 8),
+        "high": round(float(profile.high), 8),
+        "lookback": int(profile.lookback),
+        "bins": int(profile.bins),
+        "start_time": int(profile.start_ts),
+        "end_time": int(profile.ts),
+        "total_volume": round(float(profile.total_volume), 4),
+        "value_area_pct": round(float(profile.value_area_pct), 4),
+        "value_area_share": round(float(profile.value_area_share), 4),
+        "position": position,
+        "rows": [
+            {
+                "low": round(float(row.low), 8),
+                "high": round(float(row.high), 8),
+                "mid": round(float(row.mid), 8),
+                "volume": round(float(row.volume), 4),
+                "share": round(float(row.share), 5),
+                "in_value_area": bool(row.in_value_area),
+                "poc": bool(row.poc),
+            }
+            for row in profile.rows
+        ],
+        "series": [
+            {
+                "time": int(point.ts),
+                "poc": round(float(point.poc), 8),
+                "vah": round(float(point.vah), 8),
+                "val": round(float(point.val), 8),
+            }
+            for point in analysis.volume_profile_series
+        ],
+    }
+
+
+def _delta_overlay(analysis: Analysis) -> dict[str, Any]:
+    """Per-bar delta proxy, cumulative delta and detected divergences."""
+    timestamps = (
+        analysis.candles["ts"].to_numpy(dtype="int64").tolist()
+        if len(analysis.candles)
+        else []
+    )
+    deltas = analysis.delta_series.tolist() if len(analysis.delta_series) else []
+    cvd = analysis.cumulative_delta.tolist() if len(analysis.cumulative_delta) else []
+    count = min(len(timestamps), len(deltas), len(cvd))
+    series = [
+        {
+            "time": int(timestamps[i]),
+            "delta": round(float(deltas[i]), 4),
+            "cumulative": round(float(cvd[i]), 4),
+        }
+        for i in range(count)
+    ]
+    divergences = [
+        {
+            "time": int(divergence.ts),
+            "side": divergence.side,
+            "price": round(float(divergence.price), 8),
+            "prev_price": round(float(divergence.prev_price), 8),
+            "pivot_time": int(timestamps[divergence.pivot_index])
+            if 0 <= divergence.pivot_index < len(timestamps)
+            else 0,
+            "pivot_index": int(divergence.pivot_index),
+            "strength": round(float(divergence.strength), 4),
+        }
+        for divergence in analysis.delta_divergences
+    ]
+    return {
+        "available": count > 0,
+        "series": series,
+        "last": round(float(deltas[-1]), 4) if deltas else 0.0,
+        "cumulative": round(float(cvd[-1]), 4) if cvd else 0.0,
+        "divergences": divergences,
+        "latest_divergence": divergences[-1] if divergences else None,
     }
 
 

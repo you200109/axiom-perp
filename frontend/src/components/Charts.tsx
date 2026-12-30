@@ -191,10 +191,24 @@ export function MarketChart({ data }: { data: DashboardData }) {
       const value = index === 0 ? close : close * multiplier + ema[index - 1].value * (1 - multiplier);
       ema.push({ time: toTime(candles[index][0]), value });
     });
-    const markers = [...data.signals]
+    const signalMarkers = [...data.signals]
       .sort((a, b) => a.time - b.time)
       .map((signal, index) => signalMarker(signal, index))
       .filter((item): item is SeriesMarker<Time> => item !== null);
+    const divergenceMarkers: SeriesMarker<Time>[] = (data.overlays.delta?.divergences ?? [])
+      .filter((item) => Number.isFinite(item.pivot_time) && item.pivot_time > 0)
+      .map((item, index): SeriesMarker<Time> => ({
+        time: toTime(item.pivot_time),
+        position: item.side === 'bearish' ? 'aboveBar' : 'belowBar',
+        color: CYAN,
+        shape: 'circle',
+        text: item.side === 'bearish' ? 'Δ看跌背离' : 'Δ看涨背离',
+        size: 0.7,
+        id: `div-${item.pivot_time}-${index}`,
+      }));
+    const markers = [...signalMarkers, ...divergenceMarkers].sort(
+      (a, b) => Number(a.time) - Number(b.time),
+    );
     const latestSignal = [...data.signals]
       .filter((signal) => Number.isFinite(signal.time))
       .sort((a, b) => b.time - a.time)[0];
@@ -363,6 +377,15 @@ export function MarketChart({ data }: { data: DashboardData }) {
       liquidity: data.overlays.liquidity,
       ote: data.overlays.ote,
       equilibrium: data.overlays.premium_discount?.equilibrium,
+      volumeProfile: data.overlays.volume_profile
+        ? {
+            available: data.overlays.volume_profile.available,
+            poc: data.overlays.volume_profile.poc,
+            vah: data.overlays.volume_profile.vah,
+            val: data.overlays.volume_profile.val,
+            startTime: data.overlays.volume_profile.start_time,
+          }
+        : null,
       latestSignal: payload.latestSignal,
       lastCandleTime: data.candles[data.candles.length - 1]?.[0] ?? null,
       candleCount: data.candles.length,
@@ -472,19 +495,34 @@ export function MarketChart({ data }: { data: DashboardData }) {
       addRect(startTime, projectedEnd, premium.equilibrium, premium.range_low, UP, UP, '折价区', 94);
     }
 
+    const volumeProfile = data.overlays.volume_profile;
+    if (volumeProfile?.available && volumeProfile.vah > volumeProfile.val) {
+      addRect(
+        volumeProfile.start_time || startTime,
+        projectedEnd,
+        volumeProfile.vah,
+        volumeProfile.val,
+        CYAN,
+        CYAN,
+        `价值区 ${compactPrice(volumeProfile.val)}–${compactPrice(volumeProfile.vah)}`,
+        90,
+      );
+    }
+
     const addPriceLine = (
-    price: number,
-    color: string,
-    title: string,
-    lineStyle: LineStyle = LineStyle.Solid,
-  ) => {
+      price: number,
+      color: string,
+      title: string,
+      lineStyle: LineStyle = LineStyle.Solid,
+      axisLabelVisible = true,
+    ) => {
       if (!Number.isFinite(price)) return;
       const line = candleSeries.createPriceLine({
         price,
         color,
         lineWidth: 1,
         lineStyle,
-        axisLabelVisible: true,
+        axisLabelVisible,
         title,
       });
       priceLinesRef.current.push(line);
@@ -513,6 +551,24 @@ export function MarketChart({ data }: { data: DashboardData }) {
 
     if (data.overlays.premium_discount?.equilibrium) {
       addPriceLine(data.overlays.premium_discount.equilibrium, 'rgba(163, 179, 199, 0.5)', '均衡位 50%', LineStyle.Dashed);
+    }
+
+    if (volumeProfile?.available) {
+      addPriceLine(volumeProfile.poc, CYAN, `POC ${compactPrice(volumeProfile.poc)}`, LineStyle.Solid);
+      addPriceLine(
+        volumeProfile.vah,
+        hexToRgba(CYAN, 0.6),
+        `VAH ${compactPrice(volumeProfile.vah)}`,
+        LineStyle.Dotted,
+        false,
+      );
+      addPriceLine(
+        volumeProfile.val,
+        hexToRgba(CYAN, 0.6),
+        `VAL ${compactPrice(volumeProfile.val)}`,
+        LineStyle.Dotted,
+        false,
+      );
     }
 
     const signal = payload.latestSignal

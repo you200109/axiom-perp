@@ -57,6 +57,11 @@ class BacktestRequest:
     sweep_lookback: int = 6
     signal_cooldown_bars: int = 6
     ote_max_age_bars: int = 72
+    vp_lookback: int = 96
+    vp_bins: int = 32
+    vp_value_area_pct: float = 0.70
+    vp_divergence_min_strength: float = 0.05
+    vp_structure_lookback: int = 6
     enabled_strategies: list[str] = field(
         default_factory=lambda: ["pb", "ifvg", "smc", "ote"]
     )
@@ -81,6 +86,11 @@ class BacktestRequest:
             sweep_lookback=self.sweep_lookback,
             signal_cooldown_bars=self.signal_cooldown_bars,
             ote_max_age_bars=self.ote_max_age_bars,
+            vp_lookback=self.vp_lookback,
+            vp_bins=self.vp_bins,
+            vp_value_area_pct=self.vp_value_area_pct,
+            vp_divergence_min_strength=self.vp_divergence_min_strength,
+            vp_structure_lookback=self.vp_structure_lookback,
             enabled_strategies=list(self.enabled_strategies),
         )
 
@@ -171,6 +181,11 @@ class BacktestEngine:
             stop_buffer_atr=self.settings.strategy.stop_buffer_atr,
             break_even_after_r=self.settings.strategy.break_even_after_r,
             sweep_lookback=self.settings.strategy.sweep_lookback,
+            vp_lookback=self.settings.strategy.vp_lookback,
+            vp_bins=self.settings.strategy.vp_bins,
+            vp_value_area_pct=self.settings.strategy.vp_value_area_pct,
+            vp_divergence_min_strength=self.settings.strategy.vp_divergence_min_strength,
+            vp_structure_lookback=self.settings.strategy.vp_structure_lookback,
             enabled_strategies=list(self.settings.strategy.enabled_strategies),
         )
         merged_items = list(payload.items())

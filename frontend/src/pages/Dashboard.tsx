@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   BrainCircuit,
   Droplets,
   Gauge,
@@ -14,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import {
+  divergenceSideLabel,
   errorMessage,
   dataSourceLabel,
   formatCompact,
@@ -30,6 +33,7 @@ import {
   strategyLabel,
   strategyShort,
   trendLabel,
+  valuePositionLabel,
 } from '../format';
 import type { DashboardData, DerivativesSnapshot, Signal } from '../types';
 import { MarketChart } from '../components/Charts';
@@ -202,6 +206,19 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
   }
 
   const stats = data.stats;
+  const volumeProfile = data.overlays.volume_profile;
+  const deltaOverlay = data.overlays.delta;
+  const valuePosition = volumeProfile?.position ?? stats.value_position ?? 'unknown';
+  const valuePositionText = valuePositionLabel(valuePosition);
+  const latestDivergence = deltaOverlay?.latest_divergence ?? null;
+  const cumulativeDelta = stats.delta_cumulative ?? deltaOverlay?.cumulative ?? 0;
+  const deltaTone = pnlTone(cumulativeDelta);
+  const valuePositionTone =
+    valuePosition === 'below' ? 'positive' : valuePosition === 'above' ? 'negative' : 'neutral';
+  const vpPoc = volumeProfile?.poc ?? stats.poc ?? 0;
+  const vpVah = volumeProfile?.vah ?? stats.vah ?? 0;
+  const vpVal = volumeProfile?.val ?? stats.val ?? 0;
+  const vpAvailable = Boolean(volumeProfile?.available) || vpPoc > 0;
   const lastStructure = data.overlays.structure[data.overlays.structure.length - 1];
   const unswept流动性 = data.overlays.liquidity.filter((item) => !item.swept);
   const openGaps = data.overlays.fvgs.filter((gap) => gap.status === 'open' || gap.status === 'partial').length;
@@ -327,6 +344,28 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
           hint={`形成中 K 线 · ${formingText}`}
           tone={fundingRate != null ? pnlTone(fundingRate) : 'neutral'}
         />
+        <MetricCard
+          label="成交量分布 POC"
+          value={vpAvailable ? formatPrice(vpPoc) : '—'}
+          hint={
+            vpAvailable
+              ? `${valuePositionText} · VAH ${formatPrice(vpVah)} / VAL ${formatPrice(vpVal)}`
+              : '成交量分布数据暂无'
+          }
+          tone={vpAvailable ? valuePositionTone : 'neutral'}
+          icon={<BarChart3 size={16} />}
+        />
+        <MetricCard
+          label="累计 Delta（近似）"
+          value={formatCompact(cumulativeDelta)}
+          hint={
+            latestDivergence
+              ? `最近${divergenceSideLabel(latestDivergence.side)} · 强度 ${latestDivergence.strength.toFixed(2)}`
+              : '价格与累计 Delta 暂无背离'
+          }
+          tone={deltaTone}
+          icon={<Activity size={16} />}
+        />
       </div>
 
       <div className="dashboard-grid">
@@ -343,6 +382,8 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
                   <span><i className="legend-swatch ob" />订单块</span>
                   <span><i className="legend-swatch liq" />流动性</span>
                   <span><i className="legend-swatch ote" />黄金回撤区</span>
+                  <span><i className="legend-swatch vp" />价值区 / POC</span>
+                  <span><i className="legend-swatch delta" />Delta 背离</span>
                 </div>
               }
             />
@@ -397,6 +438,30 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
                   {data.overlays.ote.high > 0
                     ? `${formatPrice(data.overlays.ote.low)} — ${formatPrice(data.overlays.ote.high)}`
                     : '当前无有效黄金回撤区'}
+                </p>
+              </div>
+            </Card>
+            <Card className="matrix-card">
+              <div className="matrix-icon vp"><BarChart3 size={17} /></div>
+              <div>
+                <span className="matrix-label">成交量分布</span>
+                <strong>{vpAvailable ? valuePositionText : '等待成交量数据'}</strong>
+                <p>
+                  {vpAvailable
+                    ? `POC ${formatPrice(vpPoc)} · 价值区 ${formatPrice(vpVal)} — ${formatPrice(vpVah)}`
+                    : '当前无有效成交量分布'}
+                </p>
+              </div>
+            </Card>
+            <Card className="matrix-card">
+              <div className="matrix-icon delta"><Activity size={17} /></div>
+              <div>
+                <span className="matrix-label">Delta 背离</span>
+                <strong>{latestDivergence ? divergenceSideLabel(latestDivergence.side) : '暂无背离'}</strong>
+                <p>
+                  {latestDivergence
+                    ? `${formatTime(latestDivergence.time)} · 强度 ${latestDivergence.strength.toFixed(2)} · 累计 Delta ${formatCompact(cumulativeDelta)}`
+                    : `价格摆动与累计 Delta 同步 · 累计 ${formatCompact(cumulativeDelta)}`}
                 </p>
               </div>
             </Card>
@@ -496,6 +561,17 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
                 <span>均衡位 EQ</span>
                 <strong>{formatPrice(stats.equilibrium)}</strong>
               </div>
+              <div>
+                <span>成交量分布 POC</span>
+                <strong>{vpAvailable ? `${formatPrice(vpPoc)} · ${valuePositionText}` : '—'}</strong>
+              </div>
+              <div>
+                <span>累计 Delta / 背离</span>
+                <strong>
+                  {formatCompact(cumulativeDelta)}
+                  {latestDivergence ? ` · ${divergenceSideLabel(latestDivergence.side)}` : ' · 无背离'}
+                </strong>
+              </div>
             </div>
             <p className="insight-disclaimer">
               <Sparkles size={12} />
@@ -507,7 +583,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
             <PanelHeader
               eyebrow="交易机会队列"
               title="策略信号"
-              subtitle="反转失衡 · 结构订单块 · 回踩延续 · 黄金回撤共振"
+              subtitle="反转失衡 · 结构订单块 · 回踩延续 · 黄金回撤共振 · 量价分布"
               actions={<Badge tone={orderedSignals.length ? 'accent' : 'neutral'}>{orderedSignals.length}</Badge>}
             />
             {orderedSignals.length === 0 ? (

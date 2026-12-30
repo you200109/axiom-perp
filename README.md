@@ -63,6 +63,15 @@ docker compose up -d --build
 
 信号置信度由 `CONFIDENCE_WEIGHTS` 加权（流动性扫损、结构、订单块、FVG、OTE、趋势对齐、成交量、溢价/折价、RR 等），再经最低置信度、RR、冷却期和最大持仓时间（`max_hold_bars = 96`）过滤。回测使用 `BacktestEngine` 逐根 K 线重放；优化使用 `WalkForwardOptimizer`（Optuna）并规定样本外最低成交数/夏普/收益门槛。
 
+### 量价分布 VP 与累计 Delta（可选启用）
+
+研究路线图 `docs/research-douyin-pyta-vs-opensource.md` 中性价比最高的两项增量已落地，全部仅用 OHLCV 近似、无新增数据源，且严格因果（第 i 根 K 线的输出只读取 `<= i` 的 K 线）：
+
+- **成交量分布（Volume Profile）**：近 `vp_lookback = 96` 根 K 线的成交量按每根 K 线的高低区间均匀分配到 `vp_bins = 32` 个价格档，得到 POC（成交量最大价格档中点）与价值区 VAH/VAL（从 POC 起逐档向成交量更大的一侧扩展，直到覆盖 `vp_value_area_pct = 0.70` 的窗口成交量）。仪表盘输出价值区矩形、POC/VAH/VAL 价格线与滚动序列。
+- **累计 Delta 近似**：`delta = volume × ((close − low) − (high − close)) / (high − low)`（收盘越靠近高点越偏买方），累计求和得 CVD；在已确认的摆动高/低点上比较价格与 CVD 形成常规背离（价格更高高点 + CVD 走低 = 看跌背离；价格更低低点 + CVD 抬高 = 看涨背离），强度为 CVD 缺口除以两枢轴间的累计绝对 Delta，低于 `vp_divergence_min_strength = 0.05` 忽略。背离在枢轴被确认的那根 K 线才可见。
+- **策略族 `vp`（默认关闭，需显式启用）**：`strategy.enabled_strategies` 默认仍为 `["pb", "ifvg", "smc", "ote"]`，不改变既有回测结果；加入 `"vp"` 后启用两类形态——① Delta 背离（折价看涨 / 溢价看跌，确认 K 线 Delta 同向、放量与近期同向 CHoCH 时加分，`vp_structure_lookback = 6`）；② POC 收复（收盘重新站上/跌破 POC 且当根 Delta 与均线趋势同向，仍位于 POC-VAH / VAL-POC 价值区内）。
+- **显著性闸门**：`vp` 与其他策略共用同一随机入场对照，`POST /api/validate` 与 `POST /api/backtest` 可直接检验，例如请求体 `{"config": {"enabled_strategies": ["vp"]}}`。未通过显著性检验前不应视为具备 edge，模拟盘 `PaperDesk` 也只会跟踪 `enabled_strategies` 中的策略。
+
 ## 风险与显著性闸门
 
 - **风险约束**：`risk_per_trade_pct = 1.0`、`max_leverage = 3.0`、`max_drawdown_pct = 15.0`、`daily_loss_limit_pct = 3.0`、`max_open_positions = 1`；成本模型含 `fee_bps = 4.0`、`slippage_bps = 1.5`、`funding_rate_bps = 1.0`；`stop_buffer_atr = 0.18`、`break_even_after_r = 1.0`。
