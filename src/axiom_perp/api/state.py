@@ -783,6 +783,10 @@ class AppState:
             return base
 
     # ------------------------------------------------------------- okx private
+    def okx_orders_pending_snapshot(self, inst_type: str = "SWAP") -> dict[str, Any]:
+        """Read-only OKX live / partially filled orders (orders-pending)."""
+        return self._okx_private_snapshot("orders_pending", inst_type, archive=False)
+
     def okx_orders_snapshot(self, inst_type: str = "SWAP", *, archive: bool = False) -> dict[str, Any]:
         """Read-only OKX order history (7 days, or 3-month archive) - never places orders."""
         return self._okx_private_snapshot("orders", inst_type, archive=archive)
@@ -807,7 +811,9 @@ class AppState:
         if not self.okx.enabled or not self.okx.private_available:
             return base
         try:
-            if kind == "orders":
+            if kind == "orders_pending":
+                rows = self.okx.orders_pending(inst_type or "SWAP")
+            elif kind == "orders":
                 rows = self.okx.orders_history(inst_type or "SWAP", archive=archive)
             elif kind == "fills":
                 rows = self.okx.fills(inst_type or "SWAP", archive=archive)
