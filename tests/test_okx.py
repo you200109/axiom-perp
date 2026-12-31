@@ -975,3 +975,33 @@ def test_recent_trades_parses_signed_rows_sorts_and_caps_limit():
     assert trades[0]["size"] == pytest.approx(2.0)
     assert trades[1]["size"] == pytest.approx(-3.0)
     assert trades[1]["ts_ms"] == 1_700_000_003_000
+
+
+def test_env_keys_are_never_sent_to_a_non_official_base_url(monkeypatch):
+    """Keys in .env must only be attached when base_url is an official OKX host."""
+    monkeypatch.setenv("OKX_API_KEY", "env-key")
+    monkeypatch.setenv("OKX_API_SECRET", "env-secret")
+    monkeypatch.setenv("OKX_PASSPHRASE", "env-pass")
+    sent: list[httpx.Request] = []
+
+    def handler(request):
+        sent.append(request)
+        return _ok_response({"code": "0", "msg": "", "data": []})
+
+    client = OkxClient(
+        enabled=True,
+        base_url="http://127.0.0.1:18085",
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    )
+    assert client.private_available is False
+    assert "非官方地址" in (client.private_reason() or "")
+    # Private call raises rather than signing or calling the bridge.
+    with pytest.raises(OkxError, match="非官方地址"):
+        client._request("/api/v5/account/bills", {}, "private", signed=True)
+    assert sent == []
+
+    # Official OKX host still picks up the environment keys as normal.
+    official = OkxClient(enabled=True, transport=httpx.MockTransport(handler), clock=lambda: NOW)
+    assert official.private_available is True
+    assert official.api_key == "env-key"

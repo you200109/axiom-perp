@@ -206,13 +206,18 @@ class OkxClient:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.enabled = okx_enabled() if enabled is None else bool(enabled)
-        self.api_key = api_key or os.getenv("OKX_API_KEY", "").strip() or None
-        self.api_secret = api_secret or os.getenv("OKX_API_SECRET", "").strip() or None
-        self.passphrase = passphrase or os.getenv("OKX_PASSPHRASE", "").strip() or None
+        self.base_url = (base_url or os.getenv("OKX_BASE_URL", "") or OKX_BASE).rstrip("/")
+        # Never read OKX credentials from .env when pointed at a non-official
+        # base URL (e.g. a local bridge or relay): signing keys must only go to
+        # OKX's official host.
+        on_official_host = self.base_url in {OKX_BASE, "https://openapi.okx.com"}
+        self._allow_keys = on_official_host or (api_key is not None or api_secret is not None)
+        self.api_key = (api_key or (os.getenv("OKX_API_KEY", "").strip() if self._allow_keys else None)) or None
+        self.api_secret = (api_secret or (os.getenv("OKX_API_SECRET", "").strip() if self._allow_keys else None)) or None
+        self.passphrase = (passphrase or (os.getenv("OKX_PASSPHRASE", "").strip() if self._allow_keys else None)) or None
         if simulated is None:
             simulated = os.getenv("OKX_SIMULATED", "0").strip().lower() in _TRUE_VALUES
         self.simulated = bool(simulated)
-        self.base_url = (base_url or os.getenv("OKX_BASE_URL", "") or OKX_BASE).rstrip("/")
         self.timeout = float(timeout)
         self.instruments_ttl_seconds = float(instruments_ttl_seconds)
         self.book_ttl_seconds = float(book_ttl_seconds)
@@ -249,6 +254,8 @@ class OkxClient:
     def private_reason(self) -> str | None:
         if not self.enabled:
             return "OKX 数据已通过 AXIOM_OKX 关闭。"
+        if self.base_url not in {OKX_BASE, "https://openapi.okx.com"} and not self.private_available:
+            return "OKX_BASE_URL 指向非官方地址，已禁止发送 API 密钥，私有账户数据不可用。"
         if not self.private_available:
             return "未配置 OKX API Key / Secret Key / Passphrase，私有数据不可用。"
         return None

@@ -825,7 +825,7 @@ class AppState:
             base["reason"] = str(exc)
             return base
         except Exception as exc:  # noqa: BLE001 - never break the API
-            base["reason"] = f"OKX 私有数据获取失败: {exc}"
+            base["reason"] = f"OKX 私有数据获取失败: {str(exc).splitlines()[0]}"[:240]
             return base
 
     # ------------------------------------------------------------------ paper

@@ -128,6 +128,7 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 
 - **CORS 默认只允许本机来源**（`http://127.0.0.1:8000`、`http://localhost:8000`、Vite 开发端口 5173），防止用户浏览的任意网页读取本地只读账户数据；确需其他来源时用 `AXIOM_CORS_ORIGINS`（逗号分隔，或 `*`）显式放开。
 - **`OKX_BASE_URL` 必须使用 `https://`**：指向非 https 且非本机地址时，私有请求会直接拒绝发送凭据（公共请求不受影响）。
+- **非官方基地址一律不携带 `.env` 密钥**：当 `OKX_BASE_URL` 不是 `https://www.okx.com` 或 `https://openapi.okx.com` 时，`OkxClient` 不会从环境变量读取 `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_PASSPHRASE`（除非调用方显式传参），私有请求直接返回 `available = false` 并提示“OKX_BASE_URL 指向非官方地址，已禁止发送 API 密钥，私有账户数据不可用。”这样即使配置了本地公共行情桥接（例如 `http://127.0.0.1:18085`），`.env` 中的真实密钥也绝不会被发给桥接程序。
 - **`inst_type` 白名单**：`/api/okx/orders` 与 `/api/okx/fills` 只接受 `SPOT` / `MARGIN` / `SWAP` / `FUTURES` / `OPTION`（大小写不敏感），其余返回 422，避免任意字符串进入签名串。
 - **私有端点无额外鉴权**：与项目其余 `/api/*` 一样只依赖本机访问控制。请保持服务监听 `127.0.0.1`，不要把带密钥的实例直接暴露到公网或不可信局域网；Docker 部署时把端口映射为 `127.0.0.1:8000:8000`。
 - **签名只针对固定路径**：私有请求的路径由客户端常量表（`PRIVATE_PATHS`）决定，调用方只能传查询参数，无法让服务端对任意 URL 签名。
