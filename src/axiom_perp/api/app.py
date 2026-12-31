@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -20,6 +21,27 @@ from .state import AppState
 LOGGER = logging.getLogger("axiom.api")
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+DEFAULT_CORS_ORIGINS = (
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+)
+
+
+def _cors_origins() -> list[str]:
+    """Browser origins allowed to read the API.
+
+    The UI is served from this same origin (and the Vite dev server proxies
+    ``/api``), so only localhost origins are allowed by default.  A wildcard
+    would let any web page the user visits read local data such as the
+    read-only OKX account endpoints.  ``AXIOM_CORS_ORIGINS`` (comma separated,
+    or ``*``) overrides the list explicitly.
+    """
+    raw = os.getenv("AXIOM_CORS_ORIGINS", "").strip()
+    if raw:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    return list(DEFAULT_CORS_ORIGINS)
 
 
 @asynccontextmanager
@@ -47,7 +69,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_cors_origins(),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

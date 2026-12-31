@@ -6,7 +6,7 @@
 
 | 层级 | 位置 | 职责 |
 | --- | --- | --- |
-| 数据层 | `src/axiom_perp/data/` | ccxt → Binance / Bybit / Gate 公开 REST → 确定性合成数据回退（`data.fallback_synthetic = true`）；CoinGlass 衍生品快照（持仓量、资金费率、爆仓）；Gate 公共微观结构数据（订单簿 / 逐笔成交 / 期权链，`gate_micro.py`，`AXIOM_MICROSTRUCTURE=off` 可关闭） |
+| 数据层 | `src/axiom_perp/data/` | ccxt → Binance / Bybit / Gate 公开 REST → 确定性合成数据回退（`data.fallback_synthetic = true`）；CoinGlass 衍生品快照（持仓量、资金费率、爆仓）；Gate 公共微观结构数据（订单簿 / 逐笔成交 / 期权链，`gate_micro.py`，`AXIOM_MICROSTRUCTURE=off` 可关闭）；OKX 公共行情与只读私有账户数据（`okx.py`，`AXIOM_OKX=off` 可关闭） |
 | 分析层 | `src/axiom_perp/analysis/` | `SMCEngine` 单遍因果扫描：摆动点、BOS/CHoCH、FVG、订单块、流动性扫损、溢价/折价、OTE 区间、置信度评分；成交量分布与累计 Delta；订单簿失衡/挂单墙/大单挂撤监测（`order_book.py`）、GEX 卡（`gex.py`）、足迹聚合（`footprint.py`）；所有对象按“已知时刻”索引，避免未来函数 |
 | 回测与验证 | `src/axiom_perp/backtest/` | 逐根 K 线重放、手续费/滑点/资金费率成本模型、指标统计，以及随机入场对照显著性闸门 |
 | 优化层 | `src/axiom_perp/optimize/` | Optuna walk-forward 参数搜索，按训练/样本外切分 |
@@ -80,6 +80,16 @@ docker compose up -d --build
 - **GEX 卡**（`analysis/gex.py`，`GET /api/gex`）：用 Gate 期权链（`/options/tickers` + `/options/contracts`，`position_size` 为全市场单边持仓张数）计算做市商 Gamma 暴露。**单位已用 Black–Scholes（r = 0）数值核对**：Gate 返回的 `gamma` 是每 1 单位标的的原始 BS Gamma（d²V/dS²），不是 `S·Γ`，不要再除以现价。每张合约 `GEX_per_$1 = sign · gamma · OI张数 · multiplier · S`，`GEX_per_1% = GEX_per_$1 × S × 0.01`；`sign = +1`（Call）/ `−1`（Put）是“客户买 Call、卖 Put，做市商反向持有”的通用启发式，**并非交易所真实做市商持仓**。同时给出两种 Gamma 翻转位：`ladder`（按行权价升序累计净 GEX 的过零点，线性插值）与 `repriced`（±25% 网格、步长 0.05%、粘性行权价 IV 重定价整条链后的过零点，gammagrid 思路），仅保留跨越 0.01% 峰值幅度的过零；主翻转位优先取近月（≤30 天）`repriced`，缺省回退 `ladder` 或全链，网格内无过零时为 `null`。卡片还给出近月净 GEX、Call/Put 分项、近月 |GEX| 最大的行权价（gamma pin 候选）与全期限排行。**正 Gamma 只抑制波动、负 Gamma 放大波动，不产生方向性 alpha**——GEX 仅作仓位与止盈节奏的风控上下文（响应内 `disclaimer` 与 `dealer_assumption` 字段即此声明）。
 - **足迹图**（`analysis/footprint.py`，`GET /api/footprint`）：Gate 逐笔成交没有 `role` 字段，但 `size` 是带符号的张数（正 = 主动买，负 = 主动卖），据此按 `bucket_ms` 聚合每根 K 线的价位买卖量、Delta、累计 Delta、POC（成交量最大价位）与单档失衡标记（某价位买量 ≥ 3× 卖量记买失衡，反之为卖失衡；单档规则较粗、无最小成交量门槛，**不是可交易信号**）。仪表盘足迹卡固定使用 **1 分钟桶**（与图表周期无关；3 分钟窗口、最多 3 页），OHLCV 回退仍用图表周期 K 线。`/trades` 每页最多 1000 笔，分页从 `to` 向前滚动并按 id 去重；页数用尽仍有缺口时 `partial = true` 并给出 `coverage_pct`（窗口首尾成交时间跨度 / 请求窗口），成交高峰时覆盖可能不完整，卡片以“部分覆盖”徽标提示。逐笔不可用时回退为路线图建议的 OHLCV 近似（`mode = "ohlcv_approx"`，与累计 Delta 相同的收盘位置近似，无价位分布，`reason` 说明回退原因）。
 
+### OKX 数据接入（公共行情 + 只读私有账户数据）
+
+`src/axiom_perp/data/okx.py` 的 `OkxClient` 通过 OKX REST API v5 提供两类数据：**公共行情**（无需 Key：K 线、订单簿 ≤400 档、逐笔成交与 3 个月历史成交、合约元数据 `ctVal`/`ctMult`/`tickSz`/`stk`/`optType`/`expTime`、资金费率与历史、期权 Greeks `opt-summary`、持仓量 `open-interest`、tick bands）与**只读私有账户数据**（需要 Key + Secret + Passphrase：`orders-pending`、`orders-history` 7 天 / `orders-history-archive` 3 个月、`fills` 3 天 / `fills-history` 3 个月、`bills` 7 天 / `bills-archive` 3 个月）。客户端带 TTL 缓存与失败冷却（30 秒），**不包含任何下单/撤单接口**；私有请求按 `base64(HMAC-SHA256(secret, timestamp + METHOD + requestPathWithQuery + body))` 签名并带 `OK-ACCESS-*` 请求头。
+
+环境变量：`AXIOM_OKX=off`（或 `0`/`false`/`no`）关闭全部 OKX 请求；`OKX_API_KEY` / `OKX_API_SECRET` / `OKX_PASSPHRASE` 仅从环境变量或 `.env` 读取，**绝不写入仓库**；`OKX_SIMULATED=1` 表示模拟盘（附加 `x-simulated-trading: 1`）；`OKX_BASE_URL` 覆盖基地址（测试/代理，私有请求必须为 `https://`）。环境变量在进程启动时读取一次，修改 `.env` 后需重启服务。这些密钥只用于只读账户数据，**不会**打开实盘交易——实盘仍受 `AXIOM_ENABLE_LIVE` 与 `AXIOM_API_KEY` / `AXIOM_API_SECRET` 的独立硬锁保护。
+
+分析层全部复用现有实现：`/api/okx/orderbook` 走 `analysis/order_book.py`，`/api/okx/trades` 走 `analysis/footprint.py`（逐笔不可用时回退 OHLCV 近似），`/api/okx/gex` 走 `analysis/gex.py`（`opt-summary` + `open-interest` + `instruments`，**仅作风控上下文，非方向信号**）。所有 `/api/okx/*` 端点永不抛异常，失败时返回 `available = false` 与中文原因。OKX 数据只通过 `/api/okx/*` 提供：不嵌入 `/api/dashboard` 的 Gate 卡片，也不作为 ccxt 主行情 provider（`data.provider` 仍为 auto / gate / binance / bybit / synthetic）。`/api/okx/orders`、`/api/okx/fills` 的 `inst_type` 仅接受 `SPOT`/`MARGIN`/`SWAP`/`FUTURES`/`OPTION`；CORS 默认只允许本机来源（`AXIOM_CORS_ORIGINS` 可覆盖），私有端点与其余 `/api/*` 一样依赖本机访问控制，请勿把带密钥的实例暴露到公网。
+
+**注意**：开发机器上 `okx.com` 无法直连（2026-12-31 实测超时），客户端目前仅由离线 `MockTransport` 测试覆盖，**未做实时联调**；首次在可访问 `www.okx.com` 的机器上启用时请先逐个调用端点确认 `available`。使用只读权限的 Key 并绑定 IP 白名单；粘贴到聊天中的密钥应立即轮换。完整接口表、签名细节、单位口径（`sz × ctVal × ctMult`、`markVol` 百分比换算）与历史数据下载说明见 [`docs/okx-data-guide.md`](docs/okx-data-guide.md)。
+
 ### 自迭代（Evolution Loop，默认关闭）
 
 `optimize/evolution.py` 把 `EvolutionConfig` 接成真正的自迭代闭环：`settings.evolution.enabled = true` 时，服务启动后在后台线程按 `interval_minutes`（默认 240）运行一次；也可用 CLI `axiom evolve` 或 `POST /api/evolution/run` 手动触发一次。每次运行在 `symbol`/`timeframe`（默认 `BTC/USDT:USDT`、`1h`、`limit = 1400`）上执行 `trials`（默认 24）次 walk-forward 搜索，**只有全部闸门通过**才把候选参数写入 `settings.json` 的 `strategy`（以及 `trading.risk_per_trade_pct`），否则保持配置不变并记录原因：
@@ -139,6 +149,15 @@ alert(freq_once_per_bar_close, alert_message='{"secret":"REPLACE_ME","symbol":"{
 | GET | `/api/orderbook` | Gate 订单簿 300 档：价差、分带宽失衡、挂单墙与大单挂入/撤单事件，支持 `symbol`、`limit` 1–300 |
 | GET | `/api/gex` | Gate 期权链 GEX 卡：净 GEX、近月 GEX、Gamma 翻转位（ladder / repriced）、gamma pin，支持 `symbol` |
 | GET | `/api/footprint` | 逐笔成交足迹聚合，OHLCV 近似回退；支持 `symbol`、`timeframe`、`minutes` 1–60、`bucket_ms` 1000–3600000、`max_pages` 1–10 |
+| GET | `/api/okx/instruments` | OKX 永续合约 + 期权族合约列表；支持 `symbol` |
+| GET | `/api/okx/candles` | OKX 已确认 K 线（仅 `confirm = 1`）；支持 `symbol`、`timeframe`、`limit` 1–300 |
+| GET | `/api/okx/orderbook` | OKX 订单簿快照：价差、分带宽失衡、挂单墙；支持 `symbol`、`sz` 1–400 |
+| GET | `/api/okx/trades` | OKX 带符号成交的足迹聚合，OHLCV 近似回退；支持 `symbol`、`minutes` 1–60、`max_pages` 1–10 |
+| GET | `/api/okx/funding` | OKX 永续合约当前资金费率；支持 `symbol` |
+| GET | `/api/okx/gex` | OKX 期权链 GEX（`opt-summary` + `open-interest`），仅作风控上下文；支持 `symbol` |
+| GET | `/api/okx/orders` | 只读 OKX 历史委托（7 天 / `archive=true` 3 个月）；支持 `inst_type`（默认 `SWAP`）、`archive` |
+| GET | `/api/okx/fills` | 只读 OKX 成交明细（3 天 / `archive=true` 3 个月）；支持 `inst_type`（默认 `SWAP`）、`archive` |
+| GET | `/api/okx/bills` | 只读 OKX 账户账单（7 天 / `archive=true` 3 个月）；支持 `archive` |
 | POST | `/api/backtest` | 运行历史回测并返回完整报告与显著性结果 |
 | POST | `/api/validate` | 独立的随机入场对照显著性检验 |
 | POST | `/api/optimize` | 提交 walk-forward 优化任务 |

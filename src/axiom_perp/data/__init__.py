@@ -18,6 +18,15 @@ from .gate_micro import (
     option_underlying,
     parse_option_name,
 )
+from .okx import (
+    OkxClient,
+    OkxError,
+    okx_enabled,
+    option_family,
+    parse_okx_option_name,
+    perp_inst_id,
+    spot_inst_id,
+)
 from .provider import (
     BinanceFuturesProvider,
     BybitFuturesProvider,
@@ -43,6 +52,8 @@ __all__ = [
     "GateMicrostructureClient",
     "InstrumentSpec",
     "MarketDataService",
+    "OkxClient",
+    "OkxError",
     "ProviderError",
     "ResilientProvider",
     "SyntheticProvider",
@@ -53,8 +64,13 @@ __all__ = [
     "generate_synthetic_candles",
     "microstructure_enabled",
     "normalize_candles",
+    "okx_enabled",
+    "option_family",
     "option_underlying",
     "parse_option_name",
+    "parse_okx_option_name",
+    "perp_inst_id",
     "rolling_atr",
+    "spot_inst_id",
 ]
 
