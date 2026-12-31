@@ -165,6 +165,133 @@ def footprint(
     )
 
 
+# ------------------------------------------------------------------- okx data
+_OKX_INST_TYPES = {"SPOT", "MARGIN", "SWAP", "FUTURES", "OPTION"}
+
+
+def _okx_inst_type(value: str) -> str:
+    """Validate ``inst_type`` so only plain OKX instrument types reach the signer."""
+    normalised = (value or "SWAP").strip().upper()
+    if normalised not in _OKX_INST_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail="inst_type 仅支持 SPOT / MARGIN / SWAP / FUTURES / OPTION",
+        )
+    return normalised
+@router.get("/okx/instruments")
+def okx_instruments(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+) -> dict[str, Any]:
+    """OKX instruments (perpetual + option family) for a symbol - never raises.
+
+    ``AXIOM_OKX=off`` disables the requests; the response then carries
+    ``available = false`` and a Chinese reason.
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.okx_instruments_snapshot(symbol)
+
+
+@router.get("/okx/candles")
+def okx_candles(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+    limit: int = Query(default=120, ge=1, le=300),
+) -> dict[str, Any]:
+    """OKX confirmed candles for a timeframe (bar notation follows OKX, e.g. 1H)."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    bar = (timeframe or runtime.settings.trading.timeframe or "1m").strip()
+    if bar and bar[-1] in "hdw":
+        bar = bar[:-1] + bar[-1].upper()
+    return runtime.okx_candles_snapshot(symbol, timeframe=bar, limit=limit)
+
+
+@router.get("/okx/orderbook")
+def okx_orderbook(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    sz: int = Query(default=400, ge=1, le=400),
+) -> dict[str, Any]:
+    """OKX order book snapshot: spread, band imbalance, walls (never raises)."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.okx_order_book_snapshot(symbol, sz=sz)
+
+
+@router.get("/okx/trades")
+def okx_trades(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    minutes: int = Query(default=5, ge=1, le=60),
+    max_pages: int = Query(default=4, ge=1, le=10),
+) -> dict[str, Any]:
+    """OKX signed-trade footprint with OHLCV approximation fallback."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.okx_trades_snapshot(symbol, minutes=minutes, max_pages=max_pages)
+
+
+@router.get("/okx/funding")
+def okx_funding(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+) -> dict[str, Any]:
+    """OKX funding rate for the perpetual contract."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.okx_funding_snapshot(symbol)
+
+
+@router.get("/okx/gex")
+def okx_gex(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+) -> dict[str, Any]:
+    """Dealer GEX from OKX's option chain (opt-summary + open interest).
+
+    Risk context only: GEX describes the volatility structure, not a
+    directional edge (see ``disclaimer`` in the response).
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.okx_gex_snapshot(symbol)
+
+
+@router.get("/okx/orders")
+def okx_orders(
+    request: Request,
+    inst_type: str = Query(default="SWAP", max_length=8),
+    archive: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Read-only OKX order history (7 days, or 3-month archive with ``archive=true``)."""
+    runtime = _state(request)
+    return runtime.okx_orders_snapshot(_okx_inst_type(inst_type), archive=archive)
+
+
+@router.get("/okx/fills")
+def okx_fills(
+    request: Request,
+    inst_type: str = Query(default="SWAP", max_length=8),
+    archive: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Read-only OKX fill details (3-day / 3-month archive)."""
+    runtime = _state(request)
+    return runtime.okx_fills_snapshot(_okx_inst_type(inst_type), archive=archive)
+
+
+@router.get("/okx/bills")
+def okx_bills(
+    request: Request,
+    archive: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Read-only OKX account ledger entries (7-day / 3-month archive)."""
+    runtime = _state(request)
+    return runtime.okx_bills_snapshot(archive=archive)
+
+
 @router.get("/derivatives")
 def derivatives(
     request: Request,

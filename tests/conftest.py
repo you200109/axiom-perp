@@ -24,6 +24,30 @@ from axiom_perp.config import Settings, default_settings, load_settings  # noqa:
 from axiom_perp.data.synthetic import generate_synthetic_candles  # noqa: E402
 from axiom_perp.storage.db import Storage  # noqa: E402
 
+# A developer's local .env (loaded by axiom_perp.config through python-dotenv at
+# import time) must never leak real credentials or overrides into the offline
+# test suite, otherwise results depend on the machine the tests run on.
+for _name in (
+    "AXIOM_TESTNET",
+    "AXIOM_EXCHANGE",
+    "AXIOM_API_KEY",
+    "AXIOM_API_SECRET",
+    "AXIOM_TV_WEBHOOK_SECRET",
+    "AXIOM_TV_ALLOWED_IPS",
+    "COINGLASS_API_KEY",
+    "AXIOM_OKX",
+    "OKX_API_KEY",
+    "OKX_API_SECRET",
+    "OKX_PASSPHRASE",
+    "OKX_SIMULATED",
+    "OKX_BASE_URL",
+    "AXIOM_MICROSTRUCTURE",
+    "AXIOM_CORS_ORIGINS",
+):
+    os.environ.pop(_name, None)
+os.environ["AXIOM_MICROSTRUCTURE"] = "off"
+os.environ["AXIOM_OKX"] = "off"
+
 
 @pytest.fixture(scope="session")
 def candles():
@@ -77,11 +101,18 @@ def app_client(tmp_path, monkeypatch):
         "COINGLASS_API_KEY",
         "AXIOM_EXCHANGE",
         "AXIOM_TESTNET",
+        "AXIOM_OKX",
+        "OKX_API_KEY",
+        "OKX_API_SECRET",
+        "OKX_PASSPHRASE",
+        "OKX_SIMULATED",
+        "OKX_BASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
-    # The API test suite must stay offline: Gate microstructure cards degrade
-    # to ``available = False`` instead of hitting the network.
+    # The API test suite must stay offline: Gate/OKX data cards degrade to
+    # ``available = False`` instead of hitting the network.
     monkeypatch.setenv("AXIOM_MICROSTRUCTURE", "off")
+    monkeypatch.setenv("AXIOM_OKX", "off")
     monkeypatch.setattr(config_module, "USER_CONFIG_PATH", tmp_path / "settings.json")
 
     app_settings = load_settings()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
+from datetime import datetime, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
@@ -21,6 +22,7 @@ from ..analysis.gex import compute_gex_from_payload
 from ..analysis.order_book import OrderBookMonitor, analyze_order_book
 from ..config import VAR_DIR, Settings, load_settings, save_settings
 from ..data.gate_micro import GateMicroError, GateMicrostructureClient, option_underlying
+from ..data.okx import OkxClient, OkxError, option_family, perp_inst_id
 from ..data.service import MarketDataService
 from ..data.coinglass import CoinGlassClient
 from ..execution.desk import PaperDesk
@@ -49,6 +51,7 @@ class AppState:
         self.micro = GateMicrostructureClient(
             timeout=self.settings.data.request_timeout_seconds
         )
+        self.okx = OkxClient(timeout=self.settings.data.request_timeout_seconds)
         self.order_book_monitor = OrderBookMonitor(
             big_multiplier=5.0, min_event_notional=50_000.0
         )
@@ -476,6 +479,349 @@ class AppState:
             base["reason"] = f"足迹数据不可用: {trades_error or exc}"
             return base
 
+    # --------------------------------------------------------------- okx data
+    def okx_order_book_snapshot(self, symbol: str, *, sz: int = 400) -> dict[str, Any]:
+        """OKX order book snapshot (bands, walls, events) - never raises."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "symbol": symbol,
+            "updated_at": utc_now_ms(),
+            "reason": self.okx.reason(),
+            "events": [],
+            "monitor": {},
+        }
+        if not self.okx.enabled:
+            return base
+        try:
+            inst_id = perp_inst_id(symbol)
+            multiplier = float(self.okx.contract_info(symbol).get("quanto_multiplier") or 1.0)
+            book = self.okx.order_book(inst_id, sz=sz)
+            analysis = analyze_order_book(
+                book.get("bids"),
+                book.get("asks"),
+                multiplier=multiplier,
+                wall_min_notional=50_000.0,
+            )
+            base.update(analysis)
+            base.update(
+                {
+                    "available": bool(analysis.get("available")),
+                    "source": "okx",
+                    "symbol": symbol,
+                    "contract": book.get("inst_id"),
+                    "book_id": book.get("book_id"),
+                    "updated_at": book.get("updated_at") or base["updated_at"],
+                    "events": [],
+                    "monitor": {},
+                }
+            )
+            if not analysis.get("available"):
+                base["reason"] = analysis.get("reason")
+            return base
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the dashboard
+            base["reason"] = f"OKX 订单簿分析失败: {exc}"
+            return base
+
+    def okx_trades_snapshot(self, symbol: str, *, minutes: int = 5, max_pages: int = 4) -> dict[str, Any]:
+        """OKX signed-trade footprint over a short window (OHLCV fallback)."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "symbol": symbol,
+            "mode": "trades",
+            "reason": self.okx.reason(),
+        }
+        trades_error: str | None = None
+        if self.okx.enabled:
+            try:
+                payload = self.okx.trades(perp_inst_id(symbol), minutes=minutes, max_pages=max_pages)
+                multiplier = float(
+                    self.okx.contract_info(symbol).get("quanto_multiplier") or 1.0
+                )
+                result = footprint_from_trades(
+                    payload.get("trades") or [],
+                    multiplier=multiplier,
+                    bucket_ms=60_000,
+                    imbalance_ratio=DEFAULT_IMBALANCE_RATIO,
+                    max_bars=DEFAULT_MAX_BARS,
+                )
+                if result.get("available"):
+                    window_ms = max(1, int(payload["requested_end"]) - int(payload["requested_start"]))
+                    first_ts = payload.get("first_ts")
+                    last_ts = payload.get("last_ts")
+                    coverage = (
+                        safe_div(max(0, int(last_ts) - int(first_ts)), window_ms) * 100.0
+                        if first_ts is not None and last_ts is not None
+                        else 0.0
+                    )
+                    result.update(
+                        {
+                            "source": "okx",
+                            "symbol": symbol,
+                            "contract": payload.get("inst_id"),
+                            "multiplier": multiplier,
+                            "requested_start": int(payload["requested_start"]),
+                            "requested_end": int(payload["requested_end"]),
+                            "pages": int(payload.get("pages", 0)),
+                            "partial": bool(payload.get("partial")),
+                            "coverage_pct": round(min(coverage, 100.0), 1),
+                        }
+                    )
+                    return result
+                trades_error = result.get("reason")
+            except OkxError as exc:
+                trades_error = str(exc)
+            except Exception as exc:  # noqa: BLE001 - fall through to the approximation
+                trades_error = f"OKX 足迹聚合失败: {exc}"
+        else:
+            trades_error = base["reason"]
+
+        try:
+            tf = self.settings.trading.timeframe
+            frame = self.data.candles(symbol, tf, limit=120)
+            fallback = footprint_from_candles(
+                frame,
+                bucket_ms=60_000,
+                max_bars=DEFAULT_MAX_BARS,
+                imbalance_ratio=DEFAULT_IMBALANCE_RATIO,
+            )
+            fallback["symbol"] = symbol
+            fallback["source"] = f"{self.data.source}_ohlcv"
+            fallback["reason"] = (
+                f"OKX 逐笔成交不可用（{trades_error}），已回退为 OHLCV 近似 Delta。"
+                if trades_error
+                else fallback.get("reason")
+            )
+            fallback["partial"] = False
+            fallback["coverage_pct"] = 100.0
+            fallback["requested_start"] = None
+            fallback["requested_end"] = None
+            fallback["pages"] = 0
+            return fallback
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"OKX 足迹数据不可用: {trades_error or exc}"
+            return base
+
+    def okx_candles_snapshot(self, symbol: str, *, timeframe: str, limit: int = 120) -> dict[str, Any]:
+        """OKX candles for the chart timeframe (confirmed bars only)."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "symbol": symbol,
+            "contract": perp_inst_id(symbol),
+            "reason": self.okx.reason(),
+            "bars": [],
+        }
+        if not self.okx.enabled:
+            return base
+        try:
+            rows = self.okx.candles(
+                perp_inst_id(symbol), bar=timeframe, limit=limit
+            )
+            bars = [row for row in rows if row.get("confirm") == 1]
+            base.update(
+                {
+                    "available": bool(bars),
+                    "reason": None if bars else "OKX K 线没有已确认的记录。",
+                    "bars": bars,
+                    "first_ts": bars[0]["ts"] if bars else None,
+                    "last_ts": bars[-1]["ts"] if bars else None,
+                }
+            )
+            return base
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"OKX K 线获取失败: {exc}"
+            return base
+
+    def okx_funding_snapshot(self, symbol: str) -> dict[str, Any]:
+        """OKX funding rate for the perpetual contract."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "symbol": symbol,
+            "contract": perp_inst_id(symbol),
+            "reason": self.okx.reason(),
+        }
+        if not self.okx.enabled:
+            return base
+        try:
+            row = self.okx.funding_rate(perp_inst_id(symbol))
+            base.update({"available": True, "reason": None, **row})
+            return base
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"OKX 资金费率获取失败: {exc}"
+            return base
+
+    def okx_instruments_snapshot(self, symbol: str) -> dict[str, Any]:
+        """OKX instruments for the perpetual + option family of ``symbol``."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "symbol": symbol,
+            "reason": self.okx.reason(),
+            "swap": [],
+            "options": [],
+        }
+        if not self.okx.enabled:
+            return base
+        try:
+            swap = self.okx.instruments("SWAP", inst_id=perp_inst_id(symbol))
+            options = self.okx.instruments("OPTION", inst_family=option_family(symbol))
+            available = bool(swap or options)
+            base.update(
+                {
+                    "available": available,
+                    "reason": None if available else "OKX 未返回该标的的合约列表。",
+                    "contract": perp_inst_id(symbol),
+                    "swap": swap,
+                    "options": options,
+                }
+            )
+            return base
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"OKX 合约列表获取失败: {exc}"
+            return base
+
+    def okx_gex_snapshot(self, symbol: str) -> dict[str, Any]:
+        """Dealer GEX from OKX options (opt-summary + open interest + instruments)."""
+        family = option_family(symbol)
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx_options",
+            "underlying": family,
+            "symbol": symbol,
+            "as_of": utc_now_ms() // 1000,
+            "reason": self.okx.reason(),
+            "notes": [],
+        }
+        if not self.okx.enabled:
+            return base
+        try:
+            contracts = {row.get("instId"): row for row in self.okx.instruments("OPTION", inst_family=family)}
+            summary = self.okx.opt_summary(family)
+            open_interest = {
+                row["inst_id"]: row
+                for row in self.okx.option_open_interest("OPTION", inst_family=family).get("rows") or []
+            }
+            rows: list[dict[str, Any]] = []
+            for row in summary.get("rows") or []:
+                inst_id = row.get("inst_id") or ""
+                oi_row = open_interest.get(inst_id) or {}
+                contract = contracts.get(inst_id) or {}
+                oi = oi_row.get("oi") or 0.0
+                multiplier = (contract.get("ctVal") or 0.0) * (contract.get("ctMult") or 0.0)
+                iv = row.get("mark_iv")
+                expiration_ms = contract.get("expTime") or 0
+                if expiration_ms <= 0:
+                    expiry = str(row.get("expiry") or "")
+                    if len(expiry) == 6 and expiry.isdigit():
+                        try:
+                            # OKX options expire at 08:00 UTC on the expiry day;
+                            # instruments normally carry the exact expTime in ms.
+                            expiration_ms = int(
+                                datetime(
+                                    2000 + int(expiry[:2]),
+                                    int(expiry[2:4]),
+                                    int(expiry[4:6]),
+                                    8,
+                                    0,
+                                    tzinfo=timezone.utc,
+                                ).timestamp()
+                                * 1000
+                            )
+                        except ValueError:
+                            expiration_ms = 0
+                if oi <= 0 or multiplier <= 0 or expiration_ms <= 0:
+                    continue
+                rows.append(
+                    {
+                        "name": inst_id,
+                        "strike": row.get("strike"),
+                        "is_call": bool(row.get("is_call")),
+                        "expiration_time": expiration_ms // 1000,
+                        # gammaBS is OKX's Black-Scholes gamma (the same raw
+                        # per-unit-of-underlying convention as Gate's gamma);
+                        # the non-BS "gamma" field uses a different scale, so
+                        # it is only a fallback when gammaBS is missing.
+                        "gamma": row.get("gamma_bs") or row.get("gamma") or 0.0,
+                        "delta": row.get("delta"),
+                        "mark_iv": iv,
+                        "position_size": oi,
+                        "multiplier": multiplier,
+                        "mark_price": None,
+                        "underlying_price": row.get("fwd_px"),
+                    }
+                )
+            result = compute_gex_from_payload(
+                {"underlying": family, "index_price": None, "rows": rows},
+                now_s=float(base["as_of"]),
+            )
+            result["symbol"] = symbol
+            result["source"] = "okx_options"
+            if not rows:
+                result["available"] = False
+                result["reason"] = "OKX 期权链没有可用的持仓与 Gamma 数据。"
+            return result
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the dashboard
+            base["reason"] = f"OKX GEX 计算失败: {exc}"
+            return base
+
+    # ------------------------------------------------------------- okx private
+    def okx_orders_snapshot(self, inst_type: str = "SWAP", *, archive: bool = False) -> dict[str, Any]:
+        """Read-only OKX order history (7 days, or 3-month archive) - never places orders."""
+        return self._okx_private_snapshot("orders", inst_type, archive=archive)
+
+    def okx_fills_snapshot(self, inst_type: str = "SWAP", *, archive: bool = False) -> dict[str, Any]:
+        """Read-only OKX fill details (3-day / 3-month archive)."""
+        return self._okx_private_snapshot("fills", inst_type, archive=archive)
+
+    def okx_bills_snapshot(self, *, archive: bool = False) -> dict[str, Any]:
+        """Read-only OKX account ledger (7-day / 3-month archive)."""
+        return self._okx_private_snapshot("bills", None, archive=archive)
+
+    def _okx_private_snapshot(
+        self, kind: str, inst_type: str | None, *, archive: bool
+    ) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "okx",
+            "reason": self.okx.private_reason(),
+            "rows": [],
+        }
+        if not self.okx.enabled or not self.okx.private_available:
+            return base
+        try:
+            if kind == "orders":
+                rows = self.okx.orders_history(inst_type or "SWAP", archive=archive)
+            elif kind == "fills":
+                rows = self.okx.fills(inst_type or "SWAP", archive=archive)
+            else:
+                rows = self.okx.bills(archive=archive)
+            base.update({"available": True, "reason": None, "rows": rows})
+            return base
+        except OkxError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"OKX 私有数据获取失败: {exc}"
+            return base
+
     # ------------------------------------------------------------------ paper
     def paper_snapshot(self) -> dict[str, Any]:
         """Current paper-trading state."""
@@ -556,6 +902,10 @@ class AppState:
             pass
         try:
             self.micro.close()
+        except Exception:  # pragma: no cover
+            pass
+        try:
+            self.okx.close()
         except Exception:  # pragma: no cover
             pass
         try:
