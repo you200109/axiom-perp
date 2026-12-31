@@ -2,8 +2,11 @@ import type {
   AppSettings,
   BacktestResult,
   DashboardData,
+  FootprintSnapshot,
+  GexSnapshot,
   Health,
   OptimizerResult,
+  OrderBookSnapshot,
   PaperState,
 } from './types';
 
@@ -82,6 +85,25 @@ export const api = {
     request<DashboardData>(
       `/dashboard?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
     ),
+
+  orderbook: (symbol: string, limit = 300) =>
+    request<OrderBookSnapshot>(
+      `/orderbook?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
+    ),
+
+  gex: (symbol: string) => request<GexSnapshot>(`/gex?symbol=${encodeURIComponent(symbol)}`),
+
+  footprint: (
+    symbol: string,
+    options: { timeframe?: string; minutes?: number; bucketMs?: number; maxPages?: number } = {},
+  ) => {
+    const params = new URLSearchParams({ symbol });
+    if (options.timeframe) params.set('timeframe', options.timeframe);
+    if (options.minutes != null) params.set('minutes', String(options.minutes));
+    if (options.bucketMs != null) params.set('bucket_ms', String(options.bucketMs));
+    if (options.maxPages != null) params.set('max_pages', String(options.maxPages));
+    return request<FootprintSnapshot>(`/footprint?${params.toString()}`);
+  },
 
   backtest: (payload: {
     symbol: string;

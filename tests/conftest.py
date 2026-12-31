@@ -79,6 +79,9 @@ def app_client(tmp_path, monkeypatch):
         "AXIOM_TESTNET",
     ):
         monkeypatch.delenv(name, raising=False)
+    # The API test suite must stay offline: Gate microstructure cards degrade
+    # to ``available = False`` instead of hitting the network.
+    monkeypatch.setenv("AXIOM_MICROSTRUCTURE", "off")
     monkeypatch.setattr(config_module, "USER_CONFIG_PATH", tmp_path / "settings.json")
 
     app_settings = load_settings()

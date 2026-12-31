@@ -10,6 +10,9 @@ Examples
     Run a backtest and persist the report.
 ``axiom optimize --trials 24``
     Run the walk-forward optimizer and print the best parameters.
+``axiom evolve``
+    Run one self-iteration (walk-forward + gates) and adopt the result only
+    when every gate passes.
 ``axiom selftest``
     End-to-end smoke test of data, analysis, backtest, optimizer and the API.
 """
@@ -168,6 +171,25 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         }
     )
     return 0 if result.status == "done" else 1
+
+
+def cmd_evolve(args: argparse.Namespace) -> int:
+    """Run one self-iteration and print whether the candidate was adopted."""
+    from .optimize.evolution import EvolutionLoop
+
+    settings = load_settings()
+    if args.trials is not None:
+        settings.evolution.trials = int(args.trials)
+    if args.symbol:
+        settings.evolution.symbol = args.symbol
+    if args.timeframe:
+        settings.evolution.timeframe = args.timeframe
+    if args.limit is not None:
+        settings.evolution.limit = int(args.limit)
+    loop = EvolutionLoop(settings)
+    report = loop.run_once(seed=args.seed)
+    _emit(report.to_dict())
+    return 0 if report.status == "done" else 1
 
 
 def cmd_paper(args: argparse.Namespace) -> int:
@@ -349,6 +371,14 @@ def build_parser() -> argparse.ArgumentParser:
     optimize.add_argument("--seed", type=int, default=20240101)
     optimize.add_argument("--train-ratio", dest="train_ratio", type=float, default=0.7)
     optimize.set_defaults(func=cmd_optimize)
+
+    evolve = sub.add_parser("evolve", help="运行一次自迭代（walk-forward + 闸门）")
+    evolve.add_argument("--symbol", default=None)
+    evolve.add_argument("--timeframe", default=None)
+    evolve.add_argument("--limit", type=int, default=None)
+    evolve.add_argument("--trials", type=int, default=None)
+    evolve.add_argument("--seed", type=int, default=20240101)
+    evolve.set_defaults(func=cmd_evolve)
 
     paper = sub.add_parser("paper", help="前台运行模拟盘")
     paper.add_argument("--symbol", default="BTC/USDT:USDT")

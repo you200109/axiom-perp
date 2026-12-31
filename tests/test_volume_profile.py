@@ -440,6 +440,45 @@ def test_dashboard_payload_vp_unavailable_shape():
     assert delta["latest_divergence"] is None
 
 
+def test_dashboard_payload_empty_candles_returns_watch_verdict():
+    """Regression: an empty frame used to raise IndexError in _direction_summary."""
+    import json
+
+    from axiom_perp.data.models import empty_candles
+
+    payload = dashboard_payload(
+        SMCEngine().run(empty_candles()),
+        source="synthetic",
+        symbol="BTC/USDT:USDT",
+        timeframe="15m",
+        generated_at="2026-01-01T00:00:00+00:00",
+    )
+    direction = payload["direction"]
+    assert direction["action"] == "watch"
+    assert direction["label"] == "观望"
+    assert direction["confidence"] == 0.0
+    assert direction["signal_id"] is None
+    assert direction["reasons"]
+    assert payload["candles"] == []
+    json.dumps(payload, ensure_ascii=False)
+
+
+def test_dashboard_payload_short_frames_do_not_crash(candles):
+    import json
+
+    for bars in (1, 2, 3):
+        frame = candles.head(bars).reset_index(drop=True)
+        payload = dashboard_payload(
+            SMCEngine().run(frame),
+            source="synthetic",
+            symbol="BTC/USDT:USDT",
+            timeframe="15m",
+            generated_at="2026-01-01T00:00:00+00:00",
+        )
+        assert payload["direction"]["action"] in {"watch", "long", "short"}
+        json.dumps(payload, ensure_ascii=False)
+
+
 # ------------------------------------------------- config / backtest / gate
 def test_vp_config_defaults_and_validation():
     config = StrategyConfig()

@@ -6,13 +6,13 @@
 
 | 层级 | 位置 | 职责 |
 | --- | --- | --- |
-| 数据层 | `src/axiom_perp/data/` | ccxt → Binance / Bybit / Gate 公开 REST → 确定性合成数据回退（`data.fallback_synthetic = true`）；CoinGlass 衍生品快照（持仓量、资金费率、爆仓） |
-| 分析层 | `src/axiom_perp/analysis/` | `SMCEngine` 单遍因果扫描：摆动点、BOS/CHoCH、FVG、订单块、流动性扫损、溢价/折价、OTE 区间、置信度评分；所有对象按“已知时刻”索引，避免未来函数 |
+| 数据层 | `src/axiom_perp/data/` | ccxt → Binance / Bybit / Gate 公开 REST → 确定性合成数据回退（`data.fallback_synthetic = true`）；CoinGlass 衍生品快照（持仓量、资金费率、爆仓）；Gate 公共微观结构数据（订单簿 / 逐笔成交 / 期权链，`gate_micro.py`，`AXIOM_MICROSTRUCTURE=off` 可关闭） |
+| 分析层 | `src/axiom_perp/analysis/` | `SMCEngine` 单遍因果扫描：摆动点、BOS/CHoCH、FVG、订单块、流动性扫损、溢价/折价、OTE 区间、置信度评分；成交量分布与累计 Delta；订单簿失衡/挂单墙/大单挂撤监测（`order_book.py`）、GEX 卡（`gex.py`）、足迹聚合（`footprint.py`）；所有对象按“已知时刻”索引，避免未来函数 |
 | 回测与验证 | `src/axiom_perp/backtest/` | 逐根 K 线重放、手续费/滑点/资金费率成本模型、指标统计，以及随机入场对照显著性闸门 |
 | 优化层 | `src/axiom_perp/optimize/` | Optuna walk-forward 参数搜索，按训练/样本外切分 |
 | 执行与风险 | `src/axiom_perp/execution/`、`src/axiom_perp/risk/` | `PaperDesk` 模拟盘、`LiveBroker` 受硬锁保护的 ccxt 实盘下单、单笔风险/杠杆/回撤/日亏损/持仓数约束 |
 | 持久化 | `src/axiom_perp/storage/` | 标准库 `sqlite3`（WAL 模式），默认写入 `var/axiom.db` |
-| 服务层 | `src/axiom_perp/api/`、`src/axiom_perp/cli.py` | FastAPI 同时提供 `/api/*` 与构建好的前端静态页；`axiom` CLI 提供 `serve`/`analyze`/`backtest`/`optimize`/`paper`/`settings`/`selftest` |
+| 服务层 | `src/axiom_perp/api/`、`src/axiom_perp/cli.py` | FastAPI 同时提供 `/api/*` 与构建好的前端静态页；`axiom` CLI 提供 `serve`/`analyze`/`backtest`/`optimize`/`evolve`/`paper`/`settings`/`selftest` |
 | 前端 | `frontend/` | React 18 + TypeScript + Vite + ECharts，构建产物 `frontend/dist`，由 `/` 提供 |
 
 配置分层加载：`config/default.json` → `config/settings.json`（用户覆盖）→ 环境变量；`src/axiom_perp/config.py` 会在启动时读取项目根目录 `.env`（`python-dotenv` 为可选依赖）。
@@ -72,6 +72,25 @@ docker compose up -d --build
 - **策略族 `vp`（默认关闭，需显式启用）**：`strategy.enabled_strategies` 默认仍为 `["pb", "ifvg", "smc", "ote"]`，不改变既有回测结果；加入 `"vp"` 后启用两类形态——① Delta 背离（折价看涨 / 溢价看跌，确认 K 线 Delta 同向、放量与近期同向 CHoCH 时加分，`vp_structure_lookback = 6`）；② POC 收复（收盘重新站上/跌破 POC 且当根 Delta 与均线趋势同向，仍位于 POC-VAH / VAL-POC 价值区内）。
 - **显著性闸门**：`vp` 与其他策略共用同一随机入场对照，`POST /api/validate` 与 `POST /api/backtest` 可直接检验，例如请求体 `{"config": {"enabled_strategies": ["vp"]}}`。未通过显著性检验前不应视为具备 edge，模拟盘 `PaperDesk` 也只会跟踪 `enabled_strategies` 中的策略。
 
+### 微观结构：订单簿深度 · GEX 卡 · 足迹图（路线图 3–5）
+
+三项均只用 Gate.io **公共**接口（无需 API Key，见 `src/axiom_perp/data/gate_micro.py`），由 `httpx` 带 TTL 缓存（订单簿 1 秒、逐笔 30 秒、期权链 60 秒、合约信息 1 小时）与失败冷却（30 秒）请求；任何一项不可用时返回 `available = false` 与中文原因，绝不影响其余仪表盘。设置 `AXIOM_MICROSTRUCTURE=off`（或 `0`/`false`/`no`）可整体关闭微观结构请求。**三者都不是可交易信号**：没有新增策略族，`enabled_strategies` 默认值不变，随机入场显著性闸门也未改动——若日后把其中任何一项做成信号，必须先过闸门。
+
+- **订单簿深度**（`analysis/order_book.py`，`GET /api/orderbook`）：取永续合约 300 档快照，输出中间价、价差（bps）、±5/10/25/50 bps 分带宽买卖名义与失衡（`imbalance = (bid − ask) / (bid + ask)`，主带宽 ±10 bps，`|imbalance| ≥ 0.15` 记为买盘/卖盘占优）、全深度失衡。**流动性墙** = 档位名义 ≥ 4× 该侧档位平均名义（平均而非中位数：Gate 盘口有大量 1 张挂单，中位数会让倍数失真）且 ≥ 5 万美元。**大单挂入/撤单监测**（`OrderBookMonitor`）对相邻两次快照逐档差分（相同 `book_id` 跳过），只记录 |Δ名义| ≥ `max(5 万美元, 5 × 上一快照档位平均名义)` 的变化；阈值随盘口规模自适应。挂单变化只代表挂单意图，撤单不等于成交。仪表盘“盘口失衡与挂单墙”卡片展示上述指标与最近事件，每次仪表盘刷新都会喂给监测器累积事件。
+- **GEX 卡**（`analysis/gex.py`，`GET /api/gex`）：用 Gate 期权链（`/options/tickers` + `/options/contracts`，`position_size` 为全市场单边持仓张数）计算做市商 Gamma 暴露。**单位已用 Black–Scholes（r = 0）数值核对**：Gate 返回的 `gamma` 是每 1 单位标的的原始 BS Gamma（d²V/dS²），不是 `S·Γ`，不要再除以现价。每张合约 `GEX_per_$1 = sign · gamma · OI张数 · multiplier · S`，`GEX_per_1% = GEX_per_$1 × S × 0.01`；`sign = +1`（Call）/ `−1`（Put）是“客户买 Call、卖 Put，做市商反向持有”的通用启发式，**并非交易所真实做市商持仓**。同时给出两种 Gamma 翻转位：`ladder`（按行权价升序累计净 GEX 的过零点，线性插值）与 `repriced`（±25% 网格、步长 0.05%、粘性行权价 IV 重定价整条链后的过零点，gammagrid 思路），仅保留跨越 0.01% 峰值幅度的过零；主翻转位优先取近月（≤30 天）`repriced`，缺省回退 `ladder` 或全链，网格内无过零时为 `null`。卡片还给出近月净 GEX、Call/Put 分项、近月 |GEX| 最大的行权价（gamma pin 候选）与全期限排行。**正 Gamma 只抑制波动、负 Gamma 放大波动，不产生方向性 alpha**——GEX 仅作仓位与止盈节奏的风控上下文（响应内 `disclaimer` 与 `dealer_assumption` 字段即此声明）。
+- **足迹图**（`analysis/footprint.py`，`GET /api/footprint`）：Gate 逐笔成交没有 `role` 字段，但 `size` 是带符号的张数（正 = 主动买，负 = 主动卖），据此按 `bucket_ms` 聚合每根 K 线的价位买卖量、Delta、累计 Delta、POC（成交量最大价位）与单档失衡标记（某价位买量 ≥ 3× 卖量记买失衡，反之为卖失衡；单档规则较粗、无最小成交量门槛，**不是可交易信号**）。仪表盘足迹卡固定使用 **1 分钟桶**（与图表周期无关；3 分钟窗口、最多 3 页），OHLCV 回退仍用图表周期 K 线。`/trades` 每页最多 1000 笔，分页从 `to` 向前滚动并按 id 去重；页数用尽仍有缺口时 `partial = true` 并给出 `coverage_pct`（窗口首尾成交时间跨度 / 请求窗口），成交高峰时覆盖可能不完整，卡片以“部分覆盖”徽标提示。逐笔不可用时回退为路线图建议的 OHLCV 近似（`mode = "ohlcv_approx"`，与累计 Delta 相同的收盘位置近似，无价位分布，`reason` 说明回退原因）。
+
+### 自迭代（Evolution Loop，默认关闭）
+
+`optimize/evolution.py` 把 `EvolutionConfig` 接成真正的自迭代闭环：`settings.evolution.enabled = true` 时，服务启动后在后台线程按 `interval_minutes`（默认 240）运行一次；也可用 CLI `axiom evolve` 或 `POST /api/evolution/run` 手动触发一次。每次运行在 `symbol`/`timeframe`（默认 `BTC/USDT:USDT`、`1h`、`limit = 1400`）上执行 `trials`（默认 24）次 walk-forward 搜索，**只有全部闸门通过**才把候选参数写入 `settings.json` 的 `strategy`（以及 `trading.risk_per_trade_pct`），否则保持配置不变并记录原因：
+
+1. 随机入场对照显著性检验通过（`significance.result.passed = true`）；
+2. 样本外门槛：`min_oos_trades = 8`、`min_oos_sharpe = 0.0`、`min_oos_return_pct = -2.0`；
+3. 参数平原检测 `plateau.flat = true`（候选不能是孤立的尖峰）；
+4. 参数全部在可采纳白名单 `ADOPTABLE_KEYS` 内（`min_confidence`、`min_rr`、`target_rr`、`swing_length`、`order_block_lookback`、`stop_buffer_atr`、`signal_cooldown_bars`、`ote_start`、`ote_end`、`risk_per_trade_pct`）。
+
+自迭代永远不会触碰实盘开关。历史记录写入 SQLite（`kind = "evolution"`），可通过 `GET /api/evolution?limit=` 查询配置与最近运行。walk-forward 优化器同样对每个候选执行上述样本外门槛（`oos_gates`），未通过者不会被标记为可晋升。
+
 ## 风险与显著性闸门
 
 - **风险约束**：`risk_per_trade_pct = 1.0`、`max_leverage = 3.0`、`max_drawdown_pct = 15.0`、`daily_loss_limit_pct = 3.0`、`max_open_positions = 1`；成本模型含 `fee_bps = 4.0`、`slippage_bps = 1.5`、`funding_rate_bps = 1.0`；`stop_buffer_atr = 0.18`、`break_even_after_r = 1.0`。
@@ -115,12 +134,17 @@ alert(freq_once_per_bar_close, alert_message='{"secret":"REPLACE_ME","symbol":"{
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 存活探针、版本、实盘开关状态、数据源、模拟盘运行状态 |
-| GET | `/api/dashboard` | 仪表盘综合数据（K 线、SMC 叠加、信号、衍生品快照），支持 `symbol`、`timeframe` |
+| GET | `/api/dashboard` | 仪表盘综合数据（K 线、SMC 叠加、信号、衍生品快照，以及 `orderbook` / `gex` / `footprint` 三张微观结构卡），支持 `symbol`、`timeframe` |
 | GET | `/api/derivatives` | CoinGlass 衍生品快照，支持 `symbol`、`exchange` |
+| GET | `/api/orderbook` | Gate 订单簿 300 档：价差、分带宽失衡、挂单墙与大单挂入/撤单事件，支持 `symbol`、`limit` 1–300 |
+| GET | `/api/gex` | Gate 期权链 GEX 卡：净 GEX、近月 GEX、Gamma 翻转位（ladder / repriced）、gamma pin，支持 `symbol` |
+| GET | `/api/footprint` | 逐笔成交足迹聚合，OHLCV 近似回退；支持 `symbol`、`timeframe`、`minutes` 1–60、`bucket_ms` 1000–3600000、`max_pages` 1–10 |
 | POST | `/api/backtest` | 运行历史回测并返回完整报告与显著性结果 |
 | POST | `/api/validate` | 独立的随机入场对照显著性检验 |
 | POST | `/api/optimize` | 提交 walk-forward 优化任务 |
 | GET | `/api/optimize/{run_id}` | 查询优化任务进度与结果 |
+| GET | `/api/evolution` | 自迭代配置与最近运行记录（`limit` 1–50） |
+| POST | `/api/evolution/run` | 立即执行一次 walk-forward 自迭代（`seed`、`trials` 1–200），全部闸门通过才会写入参数 |
 | GET | `/api/paper` | 模拟盘当前快照 |
 | POST | `/api/paper/start` | 启动模拟盘循环 |
 | POST | `/api/paper/stop` | 停止模拟盘循环（不平仓） |
@@ -138,7 +162,7 @@ alert(freq_once_per_bar_close, alert_message='{"secret":"REPLACE_ME","symbol":"{
 
 独立研究（例如 [`FibAlgo/smart-money-concepts-backtest`](https://github.com/FibAlgo/smart-money-concepts-backtest)）将 SMC 规则与随机市场对照比较，发现其命中率与随机入场难以区分。SMC 的图形语言（结构、订单块、FVG、OTE）具有解释力，但**并不天然具备可验证的统计优势**。这正是本项目内置随机对照显著性闸门的原因：不把好看的回测曲线当成 edge，而是要求结果与同一成本/风险模型下的随机分布显著分离。
 
-此外：真实永续合约存在资金费率、滑点、深度不足、交易所限流、断线与 API 密钥风险；合成数据只用于离线验证链路，绝不能代表真实市场；历史表现不预示未来收益。请仅用可承受损失的资金，并先在 paper 与测试网充分验证。
+此外：真实永续合约存在资金费率、滑点、深度不足、交易所限流、断线与 API 密钥风险；合成数据只用于离线验证链路，绝不能代表真实市场；历史表现不预示未来收益。微观结构数据同样有局限：盘口挂单可随时撤销（大单挂入/撤单不等于成交），GEX 的做市商方向是基于公开持仓的启发式假设而非真实做市商账本，逐笔足迹在成交高峰时可能只覆盖窗口的一部分（见 `partial` / `coverage_pct`），OHLCV 近似 Delta 不含任何价位信息。请仅用可承受损失的资金，并先在 paper 与测试网充分验证。
 
 ## 开源许可清单
 

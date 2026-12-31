@@ -12,6 +12,7 @@ from axiom_perp.config import Settings
 from axiom_perp.optimize.walker import (
     DEFAULT_SPACE,
     INTEGER_PARAMS,
+    OOSGates,
     OptimizerResult,
     ParameterSpace,
     TrialResult,
@@ -214,6 +215,11 @@ def test_optimizer_without_significance_marks_candidates_eligible(candles):
         data_source="synthetic",
         enable_significance=False,
         plateau_samples=0,
+        # With significance disabled, eligibility is decided by the OOS gates
+        # alone; open them wide so this test keeps exercising that path.
+        min_oos_trades=0,
+        min_oos_sharpe=float("-inf"),
+        min_oos_return_pct=float("-inf"),
     )
     assert result.status == "done"
     assert result.significance_enabled is False
@@ -259,3 +265,60 @@ def test_split_index_respects_bounds():
     assert WalkForwardOptimizer._split_index(1000, 0.7) == 700
     assert WalkForwardOptimizer._split_index(1000, 0.99) == 940
     assert WalkForwardOptimizer._split_index(1000, 0.01) == 60
+
+
+def test_oos_gates_report_failures():
+    gates = OOSGates(min_trades=8, min_sharpe=0.0, min_return_pct=-2.0)
+    reasons = gates.reasons({"trades": 2, "sharpe": -1.0, "total_return_pct": -5.0})
+    assert len(reasons) == 3
+    assert any("成交" in reason for reason in reasons)
+    assert gates.passed({"trades": 8, "sharpe": 0.0, "total_return_pct": -2.0}) is True
+    assert gates.passed({"trades": 7, "sharpe": 0.0, "total_return_pct": 0.0}) is False
+
+
+def test_optimizer_rejects_candidates_that_fail_oos_gates(candles):
+    frame = candles.iloc[:300].reset_index(drop=True)
+    optimizer = WalkForwardOptimizer(Settings())
+    result = optimizer.optimize(
+        frame,
+        BacktestRequest(limit=300),
+        trials=3,
+        seed=7,
+        data_source="synthetic",
+        significance_trials=10,
+        plateau_samples=3,
+        min_oos_trades=10_000,
+    )
+    assert result.status == "done"
+    assert result.best is None
+    for item in result.results:
+        assert item["eligible"] is False
+        assert item["oos_gates"]["passed"] is False
+        assert any("成交" in reason for reason in item["oos_gates"]["reasons"])
+
+
+def test_optimizer_default_gates_follow_evolution_settings(candles):
+    frame = candles.iloc[:240].reset_index(drop=True)
+    settings = Settings()
+    settings.evolution.min_oos_trades = 10_000
+    optimizer = WalkForwardOptimizer(settings)
+    result = optimizer.optimize(
+        frame,
+        BacktestRequest(limit=240),
+        trials=2,
+        seed=1,
+        data_source="synthetic",
+        enable_significance=False,
+        plateau_samples=0,
+    )
+    assert result.best is None
+    assert all(item["eligible"] is False for item in result.results)
+    assert all(
+        item["oos_gates"]["gates"]["min_trades"] == 10_000
+        for item in result.results
+    )
+
+
+def test_bars_per_year_matches_timeframe():
+    assert WalkForwardOptimizer._bars_per_year("15m") == pytest.approx(35_040.0)
+    assert WalkForwardOptimizer._bars_per_year("1h") == pytest.approx(8_760.0)

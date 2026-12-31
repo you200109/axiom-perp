@@ -40,6 +40,22 @@ export function formatSignedPct(value: number | null | undefined, digits = 2): s
   return `${value > 0 ? '+' : ''}${value.toFixed(digits)}%`;
 }
 
+export function formatQuantity(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1_000) return formatCompact(value);
+  if (abs >= 1) return value.toFixed(3);
+  if (abs >= 0.001) return value.toFixed(4);
+  if (abs === 0) return '0';
+  return value.toPrecision(3);
+}
+
+export function formatSignedQuantity(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
+  return `${sign}${formatQuantity(Math.abs(value))}`;
+}
+
 export function formatTime(value: number | string | Date | null | undefined, withDate = true): string {
   if (value == null) return '—';
   const date = new Date(value);
@@ -280,4 +296,63 @@ export function trendLabel(trend: string): string {
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '发生未知错误';
+}
+
+export type LabelTone = 'positive' | 'negative' | 'warning' | 'neutral' | 'info' | 'accent';
+
+export function orderBookBiasLabel(value: string): { label: string; tone: LabelTone } {
+  if (value === 'bid_heavy') return { label: '买盘占优', tone: 'positive' };
+  if (value === 'ask_heavy') return { label: '卖盘占优', tone: 'negative' };
+  if (value === 'balanced') return { label: '买卖均衡', tone: 'neutral' };
+  return { label: '盘口未知', tone: 'neutral' };
+}
+
+export function bookSideLabel(side: string): string {
+  if (side === 'bid') return '买盘';
+  if (side === 'ask') return '卖盘';
+  return '未知方向';
+}
+
+export function bookEventKindLabel(kind: string): string {
+  if (kind === 'add') return '挂入';
+  if (kind === 'cancel') return '撤单';
+  return '挂单变化';
+}
+
+export function gexRegimeLabel(regime: string): { label: string; tone: LabelTone } {
+  if (regime === 'positive') return { label: '正 Gamma 区', tone: 'info' };
+  if (regime === 'negative') return { label: '负 Gamma 区', tone: 'warning' };
+  if (regime === 'at_flip') return { label: '翻转位附近', tone: 'neutral' };
+  return { label: '翻转位未知', tone: 'neutral' };
+}
+
+export function gexMethodLabel(method: string): string {
+  const labels: Record<string, string> = {
+    repriced: '近月重定价',
+    ladder: '近月阶梯',
+    repriced_all: '全链重定价',
+    ladder_all: '全链阶梯',
+    none: '未找到翻转位',
+  };
+  return labels[method] ?? '翻转位方法未知';
+}
+
+export function gexSignLabel(sign: string): string {
+  if (sign === 'positive') return '净正 Gamma';
+  if (sign === 'negative') return '净负 Gamma';
+  if (sign === 'neutral') return 'Gamma 中性';
+  return 'Gamma 未知';
+}
+
+export function footprintModeLabel(mode: string): string {
+  if (mode === 'trades') return '逐笔成交';
+  if (mode === 'ohlcv_approx') return 'OHLCV 近似';
+  return '足迹模式未知';
+}
+
+export function footprintBucketLabel(bucketMs: number | null | undefined): string {
+  if (bucketMs == null || !Number.isFinite(bucketMs) || bucketMs <= 0) return '—';
+  if (bucketMs < 60_000) return `${Math.round(bucketMs / 1000)} 秒`;
+  if (bucketMs % 60_000 === 0) return `${bucketMs / 60_000} 分钟`;
+  return `${(bucketMs / 60_000).toFixed(1)} 分钟`;
 }

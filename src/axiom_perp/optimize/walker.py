@@ -119,6 +119,7 @@ class TrialResult:
     rank: int = 0
     significance: dict[str, Any] = field(default_factory=dict)
     plateau: dict[str, Any] = field(default_factory=dict)
+    oos_gates: dict[str, Any] = field(default_factory=dict)
     eligible: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -133,6 +134,7 @@ class TrialResult:
             "rank": self.rank,
             "significance": self.significance,
             "plateau": self.plateau,
+            "oos_gates": self.oos_gates,
             "eligible": self.eligible,
         }
 
@@ -168,6 +170,39 @@ class OptimizerResult:
             "note": self.note,
             "sampler": self.sampler,
             "significance_enabled": self.significance_enabled,
+        }
+
+
+@dataclass(slots=True)
+class OOSGates:
+    """Minimum out-of-sample quality a candidate must clear before promotion."""
+
+    min_trades: int = 8
+    min_sharpe: float = 0.0
+    min_return_pct: float = -2.0
+
+    def reasons(self, oos_metrics: dict[str, Any]) -> list[str]:
+        """Human-readable list of failed gates (empty when everything passes)."""
+        failed: list[str] = []
+        trades = int(oos_metrics.get("trades", 0) or 0)
+        if trades < self.min_trades:
+            failed.append(f"样本外成交 {trades} 笔 < 最低 {self.min_trades} 笔")
+        sharpe = float(oos_metrics.get("sharpe", 0.0) or 0.0)
+        if sharpe < self.min_sharpe:
+            failed.append(f"样本外夏普 {sharpe:.3f} < 最低 {self.min_sharpe:.3f}")
+        total_return = float(oos_metrics.get("total_return_pct", 0.0) or 0.0)
+        if total_return < self.min_return_pct:
+            failed.append(f"样本外收益 {total_return:.2f}% < 最低 {self.min_return_pct:.2f}%")
+        return failed
+
+    def passed(self, oos_metrics: dict[str, Any]) -> bool:
+        return not self.reasons(oos_metrics)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "min_trades": self.min_trades,
+            "min_sharpe": self.min_sharpe,
+            "min_return_pct": self.min_return_pct,
         }
 
 
@@ -300,8 +335,42 @@ class WalkForwardOptimizer:
         alpha: float = 0.05,
         enable_significance: bool = True,
         plateau_samples: int = 20,
+        min_oos_trades: int | None = None,
+        min_oos_sharpe: float | None = None,
+        min_oos_return_pct: float | None = None,
     ) -> OptimizerResult:
-        """Run the search and return the walk-forward report."""
+        """Run the search and return the walk-forward report.
+
+        Candidates are promoted only when they clear **all** of:
+
+        * the random-entry significance gate (when enabled),
+        * the out-of-sample quality gates (``min_oos_trades`` /
+          ``min_oos_sharpe`` / ``min_oos_return_pct``; defaults taken from the
+          persisted ``evolution`` settings), and
+        * the parameter-plateau check (a lone spike in a losing neighbourhood
+          is treated as overfitting).
+
+        ``None`` for a gate argument means "use the configured default"; pass
+        ``0`` / ``-inf`` to disable that individual gate.
+        """
+        evolution = getattr(self.settings, "evolution", None)
+        gates = OOSGates(
+            min_trades=int(
+                min_oos_trades
+                if min_oos_trades is not None
+                else getattr(evolution, "min_oos_trades", 8)
+            ),
+            min_sharpe=float(
+                min_oos_sharpe
+                if min_oos_sharpe is not None
+                else getattr(evolution, "min_oos_sharpe", 0.0)
+            ),
+            min_return_pct=float(
+                min_oos_return_pct
+                if min_oos_return_pct is not None
+                else getattr(evolution, "min_oos_return_pct", -2.0)
+            ),
+        )
         run_id = f"opt-{uuid.uuid4().hex[:12]}"
         result = OptimizerResult(
             id=run_id,
@@ -354,7 +423,9 @@ class WalkForwardOptimizer:
         for candidate in candidates[: max(1, top_k)]:
             request_o = self._apply(self._clone(request), candidate.params)
             oos_result = self.engine.run(test_frame, request_o, data_source)
-            oos_metrics = self._window_metrics(oos_result, test_start_ts)
+            oos_metrics = self._window_metrics(
+                oos_result, test_start_ts, request_o.timeframe
+            )
             candidate.oos_metrics = oos_metrics
             candidate.oos_score = score_metrics(oos_metrics)
             candidate.oos_trades = int(oos_metrics.get("trades", 0))
@@ -362,9 +433,25 @@ class WalkForwardOptimizer:
         validated = [item for item in candidates if item.oos_metrics]
         pool = validated or candidates
 
+        # Out-of-sample quality gates: a candidate must have enough trades,
+        # a non-negative Sharpe and a bounded return before it can be promoted,
+        # regardless of how good the in-sample score looked.
+        for candidate in pool:
+            reasons = (
+                gates.reasons(candidate.oos_metrics)
+                if candidate.oos_metrics
+                else ["缺少样本外验证结果"]
+            )
+            candidate.oos_gates = {
+                "gates": gates.to_dict(),
+                "passed": not reasons,
+                "reasons": reasons,
+            }
+
         if enable_significance:
             for candidate in pool:
                 if not candidate.oos_metrics:
+                    candidate.eligible = False
                     continue
                 request_s = self._apply(self._clone(request), candidate.params)
                 candidate.significance = self._significance(
@@ -375,14 +462,15 @@ class WalkForwardOptimizer:
                     seed=seed + candidate.rank,
                     alpha=alpha,
                 )
-                candidate.eligible = bool(
+                random_passed = bool(
                     candidate.significance.get("result", {}).get("passed", False)
                 )
+                candidate.eligible = random_passed and candidate.oos_gates["passed"]
             eligible = [item for item in pool if item.eligible]
         else:
             for candidate in pool:
-                candidate.eligible = True
-            eligible = pool
+                candidate.eligible = bool(candidate.oos_gates["passed"])
+            eligible = [item for item in pool if item.eligible]
 
         if eligible:
             best = max(
@@ -395,23 +483,43 @@ class WalkForwardOptimizer:
                 samples=plateau_samples,
                 seed=seed + 991,
             )
-            result.best = {
-                "params": best.params,
-                "score": best.oos_score if best.oos_metrics else best.score,
-                "metrics": best.oos_metrics or best.metrics,
-                "train_score": best.score,
-                "train_metrics": best.train_metrics,
-                "significance": best.significance,
-                "plateau": best.plateau,
-            }
+            promoted = bool(best.plateau.get("flat", True))
+            if not promoted:
+                # A lone profitable spike surrounded by losing neighbours is
+                # the signature of overfitting - refuse to promote it.
+                best.eligible = False
+            result.best = (
+                {
+                    "params": best.params,
+                    "score": best.oos_score if best.oos_metrics else best.score,
+                    "metrics": best.oos_metrics or best.metrics,
+                    "train_score": best.score,
+                    "train_metrics": best.train_metrics,
+                    "significance": best.significance,
+                    "plateau": best.plateau,
+                    "oos_gates": best.oos_gates,
+                }
+                if promoted
+                else None
+            )
+            if not promoted:
+                result.note = (
+                    "候选参数通过了显著性与样本外门槛，但参数邻域多数亏损（疑似过拟合尖峰），"
+                    "因此未产出可上线参数。"
+                )
         else:
             result.best = None
-            result.note = (
-                "所有参数集均未通过随机对照显著性检验，未产出可上线的参数；"
-                "这属于有效结论，请勿把样本内收益当作可交易优势。"
-                if enable_significance
-                else "样本外验证未产出有效参数集。"
-            )
+            any_oos_pass = any(item.oos_gates["passed"] for item in pool)
+            if enable_significance and any_oos_pass:
+                result.note = (
+                    "所有参数集均未通过随机对照显著性检验，未产出可上线的参数；"
+                    "这属于有效结论，请勿把样本内收益当作可交易优势。"
+                )
+            else:
+                result.note = (
+                    "所有参数集均未通过样本外质量门槛（成交数 / 夏普 / 收益）"
+                    "或随机对照显著性检验，未产出可上线参数。"
+                )
 
         result.results = [item.to_dict() for item in candidates]
         result.progress = 100.0
@@ -423,7 +531,22 @@ class WalkForwardOptimizer:
         return replace(request)
 
     @staticmethod
-    def _window_metrics(result: Any, start_ts: int) -> dict[str, Any]:
+    def _bars_per_year(timeframe: str) -> float:
+        """Annualisation factor for the Sharpe/Sortino ratios of one timeframe."""
+        from ..utils import timeframe_to_ms
+
+        try:
+            step_ms = int(timeframe_to_ms(timeframe))
+        except Exception:
+            step_ms = 0
+        if step_ms <= 0:
+            step_ms = 900_000
+        return 365.0 * 86_400_000.0 / step_ms
+
+    @staticmethod
+    def _window_metrics(
+        result: Any, start_ts: int, timeframe: str = "15m"
+    ) -> dict[str, Any]:
         """Recompute metrics for the out-of-sample slice of a backtest result."""
         from ..backtest.metrics import compute_metrics
 
@@ -455,5 +578,7 @@ class WalkForwardOptimizer:
             )
             for trade in trades
         ]
-        return compute_metrics(curve, records, starting, 35_040.0)
+        return compute_metrics(
+            curve, records, starting, WalkForwardOptimizer._bars_per_year(timeframe)
+        )
 
