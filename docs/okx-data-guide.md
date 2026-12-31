@@ -102,6 +102,7 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 | GET | `/api/okx/trades` | `symbol`、`minutes` 1–60、`max_pages` 1–10 | OKX 带符号成交的 1 分钟足迹聚合（复用 `analysis/footprint.py`）；只聚合窗口 `[now − minutes, now]` 内的成交；逐笔不可用时回退为 OHLCV 近似 |
 | GET | `/api/okx/funding` | `symbol` | 永续合约当前资金费率；数据为空时 `available = false`（原因“OKX 资金费率数据为空: …”） |
 | GET | `/api/okx/gex` | `symbol` | OKX 期权链做市商 GEX（`opt-summary` + `open-interest` + `instruments`，复用 `analysis/gex.py`） |
+| GET | `/api/okx/orders-pending` | `inst_type`（默认 `SWAP`） | 只读：当前未完成委托（`live` / `partially_filled`，OKX 单次最多 100 条） |
 | GET | `/api/okx/orders` | `inst_type`（默认 `SWAP`）、`archive`（默认 `false`） | 只读：`orders-history`（7 天）或 `orders-history-archive`（3 个月）；注意该端点走的是**历史委托**而非 `orders-pending` |
 | GET | `/api/okx/fills` | `inst_type`（默认 `SWAP`）、`archive`（默认 `false`） | 只读：`fills`（3 天）或 `fills-history`（3 个月） |
 | GET | `/api/okx/bills` | `archive`（默认 `false`） | 只读：`bills`（7 天）或 `bills-archive`（3 个月） |

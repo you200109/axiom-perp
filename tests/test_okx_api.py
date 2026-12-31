@@ -154,6 +154,11 @@ class _FakeOkx:
         self._check("orders")
         return [{"ordId": "1", "instId": "BTC-USDT-SWAP", "state": "filled"}]
 
+    def orders_pending(self, inst_type: str | None = None, **kwargs) -> list[dict]:
+        self._check("orders_pending")
+        self.calls.append(("orders_pending", inst_type))
+        return [{"ordId": "p1", "instId": "BTC-USDT-SWAP", "state": "live"}]
+
     def fills(self, inst_type: str, **kwargs) -> list[dict]:
         self._check("fills")
         return [{"tradeId": "9", "fillPx": "20000", "fillSz": "1", "side": "buy"}]
@@ -277,6 +282,33 @@ def test_okx_private_endpoints_degrade_without_keys(app_client):
     body = app_client.get("/api/okx/orders").json()
     assert body["available"] is False
     assert "未配置 OKX API Key" in body["reason"]
+
+
+def test_okx_orders_pending_endpoint_forwards_inst_type(app_client):
+    runtime = app_client.app.state.runtime
+    fake = _FakeOkx()
+    _install(runtime, fake)
+
+    body = app_client.get("/api/okx/orders-pending", params={"inst_type": "spot"}).json()
+    assert body["available"] is True
+    assert body["source"] == "okx"
+    assert body["rows"][0]["ordId"] == "p1"
+    assert fake.calls == [("orders_pending", "SPOT")]
+    assert app_client.get("/api/okx/orders-pending", params={"inst_type": "BAD"}).status_code == 422
+
+
+def test_okx_orders_pending_degrades_without_keys_or_on_error(app_client):
+    runtime = app_client.app.state.runtime
+    _install(runtime, _FakeOkx(keys=False))
+    body = app_client.get("/api/okx/orders-pending").json()
+    assert body["available"] is False
+    assert body["rows"] == []
+    assert "未配置 OKX API Key" in body["reason"]
+
+    _install(runtime, _FakeOkx(fail="orders_pending"))
+    body = app_client.get("/api/okx/orders-pending").json()
+    assert body["available"] is False
+    assert "冷却" in body["reason"]
 
 
 def test_okx_endpoints_off_by_default_in_tests(app_client):
@@ -439,6 +471,9 @@ def test_okx_private_routes_return_available_false_when_client_raises(app_client
         def orders_history(self, inst_type: str, **kwargs) -> list[dict]:
             raise OkxError("OKX /api/v5/trade/orders-history 接口冷却中（模拟失败）")
 
+        def orders_pending(self, inst_type: str | None = None, **kwargs) -> list[dict]:
+            raise OkxError("OKX orders-pending 请求失败: boom")
+
         def fills(self, inst_type: str, **kwargs) -> list[dict]:
             raise OkxError("OKX fills 请求失败: boom")
 
@@ -451,6 +486,11 @@ def test_okx_private_routes_return_available_false_when_client_raises(app_client
     assert orders["available"] is False
     assert orders["rows"] == []
     assert "订单簿" not in orders["reason"]
+
+    pending = app_client.get("/api/okx/orders-pending").json()
+    assert pending["available"] is False
+    assert pending["rows"] == []
+    assert "OKX orders-pending 请求失败" in pending["reason"]
 
     fills = app_client.get("/api/okx/fills").json()
     assert fills["available"] is False

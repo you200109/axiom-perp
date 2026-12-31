@@ -155,6 +155,7 @@ alert(freq_once_per_bar_close, alert_message='{"secret":"REPLACE_ME","symbol":"{
 | GET | `/api/okx/trades` | OKX 带符号成交的足迹聚合，OHLCV 近似回退；支持 `symbol`、`minutes` 1–60、`max_pages` 1–10 |
 | GET | `/api/okx/funding` | OKX 永续合约当前资金费率；支持 `symbol` |
 | GET | `/api/okx/gex` | OKX 期权链 GEX（`opt-summary` + `open-interest`），仅作风控上下文；支持 `symbol` |
+| GET | `/api/okx/orders-pending` | 只读 OKX 当前未完成委托（挂单，单次最多 100 条）；支持 `inst_type`（默认 `SWAP`） |
 | GET | `/api/okx/orders` | 只读 OKX 历史委托（7 天 / `archive=true` 3 个月）；支持 `inst_type`（默认 `SWAP`）、`archive` |
 | GET | `/api/okx/fills` | 只读 OKX 成交明细（3 天 / `archive=true` 3 个月）；支持 `inst_type`（默认 `SWAP`）、`archive` |
 | GET | `/api/okx/bills` | 只读 OKX 账户账单（7 天 / `archive=true` 3 个月）；支持 `archive` |

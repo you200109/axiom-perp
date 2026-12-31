@@ -260,6 +260,16 @@ def okx_gex(
     return runtime.okx_gex_snapshot(symbol)
 
 
+@router.get("/okx/orders-pending")
+def okx_orders_pending(
+    request: Request,
+    inst_type: str = Query(default="SWAP", max_length=8),
+) -> dict[str, Any]:
+    """Read-only OKX live / partially filled orders (orders-pending, limit 100)."""
+    runtime = _state(request)
+    return runtime.okx_orders_pending_snapshot(_okx_inst_type(inst_type))
+
+
 @router.get("/okx/orders")
 def okx_orders(
     request: Request,
