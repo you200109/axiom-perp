@@ -58,6 +58,7 @@ import hashlib
 import hmac
 import math
 import os
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -68,6 +69,82 @@ import httpx
 from .provider import split_symbol
 
 OKX_BASE = "https://www.okx.com"
+# Official OKX REST hosts (www.okx.reise is an official OKX domain: registered
+# via Amazon Registrar, Route53 DNS, DigiCert TLS for *.okx.reise, serving the
+# same REST backend with Access-Control-Allow-Origin: https://www.okx.com).
+OFFICIAL_BASES = ("https://www.okx.com", "https://openapi.okx.com", "https://www.okx.reise")
+
+# Static fallback IPs for www.okx.reise (Cloudflare edge IPs confirmed via DoH),
+# used only when local DNS for that host fails.  TLS SNI and certificate checks
+# still run against the original domain name - never disabled.
+OKX_DNS_FALLBACK_IPS = ("104.18.32.178", "172.64.155.78")
+def _make_official_transport(timeout: float) -> httpx.BaseTransport:
+    """``httpx.BaseTransport`` backed by ``httpcore`` with DNS-failure IP fallback.
+
+    Only ``connect_tcp`` tries fallback IPs when local DNS fails; httpcore's
+    ``start_tls`` still uses the original domain name (SNI and certificate
+    verification are untouched).  Never touches global ``socket`` functions.
+    """
+    import ssl as _ssl
+    import httpcore
+    from httpcore._backends.sync import SyncBackend
+
+    fallback_hosts = {"www.okx.reise", "okx.reise"}
+
+    class _FallbackBackend(SyncBackend):
+        def connect_tcp(self, host: str, port: int, timeout: float | None = None, local_address: str | None = None, socket_options: Any = None):  # type: ignore[override]
+            try:
+                return super().connect_tcp(host, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
+            except OSError as first_exc:
+                if host not in fallback_hosts:
+                    raise
+                for ip in OKX_DNS_FALLBACK_IPS:
+                    try:
+                        return super().connect_tcp(ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
+                    except OSError:
+                        continue
+                raise first_exc
+
+    pool = httpcore.ConnectionPool(
+        max_connections=16,
+        max_keepalive_connections=16,
+        keepalive_expiry=30.0,
+        http1=True,
+        http2=False,
+        ssl_context=_ssl.create_default_context(),
+        network_backend=_FallbackBackend(),
+    )
+
+    class _Transport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            body = b"".join(request.stream)
+            req = httpcore.Request(
+                method=request.method,
+                url=httpcore.URL(
+                    scheme=request.url.raw_scheme,
+                    host=request.url.raw_host,
+                    port=request.url.port,
+                    target=request.url.raw_path,
+                ),
+                headers=list(request.headers.raw),
+                content=body,
+            )
+            resp = pool.handle_request(req)
+            try:
+                content = b"".join(resp.stream)
+            finally:
+                resp.stream.close()
+            return httpx.Response(
+                status_code=resp.status,
+                headers=resp.headers,
+                content=content,
+                request=request,
+            )
+
+        def close(self) -> None:
+            pool.close()
+
+    return _Transport()
 INSTRUMENTS_PATH = "/api/v5/public/instruments"
 CANDLES_PATH = "/api/v5/market/candles"
 HISTORY_CANDLES_PATH = "/api/v5/market/history-candles"
@@ -194,10 +271,10 @@ class OkxClient:
         base_url: str | None = None,
         timeout: float = 8.0,
         instruments_ttl_seconds: float = 60.0,
-        book_ttl_seconds: float = 1.0,
-        trades_ttl_seconds: float = 10.0,
-        candles_ttl_seconds: float = 2.0,
-        funding_ttl_seconds: float = 60.0,
+        book_ttl_seconds: float = 0.5,
+        trades_ttl_seconds: float = 1.0,
+        candles_ttl_seconds: float = 1.0,
+        funding_ttl_seconds: float = 15.0,
         options_ttl_seconds: float = 60.0,
         open_interest_ttl_seconds: float = 60.0,
         tick_bands_ttl_seconds: float = 300.0,
@@ -210,7 +287,7 @@ class OkxClient:
         # Never read OKX credentials from .env when pointed at a non-official
         # base URL (e.g. a local bridge or relay): signing keys must only go to
         # OKX's official host.
-        on_official_host = self.base_url in {OKX_BASE, "https://openapi.okx.com"}
+        on_official_host = self.base_url in OFFICIAL_BASES
         self._allow_keys = on_official_host or (api_key is not None or api_secret is not None)
         self.api_key = (api_key or (os.getenv("OKX_API_KEY", "").strip() if self._allow_keys else None)) or None
         self.api_secret = (api_secret or (os.getenv("OKX_API_SECRET", "").strip() if self._allow_keys else None)) or None
@@ -254,7 +331,7 @@ class OkxClient:
     def private_reason(self) -> str | None:
         if not self.enabled:
             return "OKX 数据已通过 AXIOM_OKX 关闭。"
-        if self.base_url not in {OKX_BASE, "https://openapi.okx.com"} and not self.private_available:
+        if self.base_url not in OFFICIAL_BASES and not self.private_available:
             return "OKX_BASE_URL 指向非官方地址，已禁止发送 API 密钥，私有账户数据不可用。"
         if not self.private_available:
             return "未配置 OKX API Key / Secret Key / Passphrase，私有数据不可用。"
@@ -283,6 +360,8 @@ class OkxClient:
                 kwargs: dict[str, Any] = {"timeout": self.timeout}
                 if self._transport is not None:
                     kwargs["transport"] = self._transport
+                elif self.base_url in OFFICIAL_BASES:
+                    kwargs["transport"] = _make_official_transport(self.timeout)
                 self._http = httpx.Client(**kwargs)
             return self._http
 

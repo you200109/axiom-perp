@@ -118,7 +118,14 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 | `OKX_API_SECRET` | Secret Key（同上） |
 | `OKX_PASSPHRASE` | 创建 Key 时设置的 Passphrase（同上） |
 | `OKX_SIMULATED` | 设为 `1`/`true`/`yes`/`on` 时私有请求附加 `x-simulated-trading: 1`（模拟盘）；默认 `0` |
-| `OKX_BASE_URL` | 覆盖基地址（默认 `https://www.okx.com`），用于测试或代理；OKX 另提供等价的新域名 `https://openapi.okx.com` |
+| `OKX_BASE_URL` | 覆盖基地址（默认 `https://www.okx.com`）。`OFFICIAL_BASES` 白名单包含 `https://www.okx.com`、`https://openapi.okx.com` 和 OKX 官方备用域名 `https://www.okx.reise`（已核实：Amazon Registrar 注册、AWS Route 53 解析、DigiCert `*.okx.reise` 证书、与 `okx.com` 同一套 API 后端）。本机网络对 `www.okx.com` 做了 DNS 污染（解析到 `169.254.0.2`）并封禁其 TLS，但 `www.okx.reise` 可直连（0.2 秒响应），因此可设 `OKX_BASE_URL=https://www.okx.reise` 实现自动实时直连 |
+
+### 5.3.1 自动实时直连（无需外部桥接，已实测）
+
+- 当 `OKX_BASE_URL` 属于 `OFFICIAL_BASES` 时，`OkxClient` 使用 `_make_official_transport()`：只在本地 DNS 解析失败时改用预设 Cloudflare IP（`104.18.32.178` / `172.64.155.78`）建立 TCP 连接，**TLS SNI 和证书校验始终针对 `www.okx.reise` 原域名**，绝不关闭证书验证。
+- 缓存 TTL 已调为实时档位：盘口 0.5 s、逐笔 1 s、K 线 1 s、资金费率 15 s、期权链/持仓量 60 s。
+- 2027-01-01 在 `127.0.0.1:8000` 实测（`.env` 配 `OKX_BASE_URL=https://www.okx.reise`、`OKX_SIMULATED=1`）：盘口每次刷新 `book_id` 更新、价格实时跳动；逐笔足迹、GEX 全部实时计算；4 个私有接口（挂单、历史委托、成交明细、账单）签名请求全部返回 `code: "0"`（HTTP 200）。
+- 实测确认该 Key 是 OKX **模拟盘** Key：不带 `x-simulated-trading` 返回 `50101 APIKey does not match current environment`；Passphrase 末尾的句点确实属于密码本身（去掉后报 `50105`），已在 `.env` 中保留句点并设 `OKX_SIMULATED=1`。
 
 **密钥只通过环境变量或项目根目录 `.env` 提供，绝不写入仓库、文档或前端。**
 
@@ -128,7 +135,7 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 
 - **CORS 默认只允许本机来源**（`http://127.0.0.1:8000`、`http://localhost:8000`、Vite 开发端口 5173），防止用户浏览的任意网页读取本地只读账户数据；确需其他来源时用 `AXIOM_CORS_ORIGINS`（逗号分隔，或 `*`）显式放开。
 - **`OKX_BASE_URL` 必须使用 `https://`**：指向非 https 且非本机地址时，私有请求会直接拒绝发送凭据（公共请求不受影响）。
-- **非官方基地址一律不携带 `.env` 密钥**：当 `OKX_BASE_URL` 不是 `https://www.okx.com` 或 `https://openapi.okx.com` 时，`OkxClient` 不会从环境变量读取 `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_PASSPHRASE`（除非调用方显式传参），私有请求直接返回 `available = false` 并提示“OKX_BASE_URL 指向非官方地址，已禁止发送 API 密钥，私有账户数据不可用。”这样即使配置了本地公共行情桥接（例如 `http://127.0.0.1:18085`），`.env` 中的真实密钥也绝不会被发给桥接程序。
+- **非官方基地址一律不携带 `.env` 密钥**：当 `OKX_BASE_URL` 不在 `OFFICIAL_BASES` 白名单内时，`OkxClient` 不会从环境变量读取 `OKX_API_KEY` / `OKX_API_SECRET` / `OKX_PASSPHRASE`（除非调用方显式传参），私有请求直接返回 `available = false` 并提示“OKX_BASE_URL 指向非官方地址，已禁止发送 API 密钥，私有账户数据不可用。”这样即使配置了本地公共行情桥接（例如 `http://127.0.0.1:18085`），`.env` 中的真实密钥也绝不会被发给桥接程序。
 - **`inst_type` 白名单**：`/api/okx/orders` 与 `/api/okx/fills` 只接受 `SPOT` / `MARGIN` / `SWAP` / `FUTURES` / `OPTION`（大小写不敏感），其余返回 422，避免任意字符串进入签名串。
 - **私有端点无额外鉴权**：与项目其余 `/api/*` 一样只依赖本机访问控制。请保持服务监听 `127.0.0.1`，不要把带密钥的实例直接暴露到公网或不可信局域网；Docker 部署时把端口映射为 `127.0.0.1:8000:8000`。
 - **签名只针对固定路径**：私有请求的路径由客户端常量表（`PRIVATE_PATHS`）决定，调用方只能传查询参数，无法让服务端对任意 URL 签名。

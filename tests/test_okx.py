@@ -1005,3 +1005,11 @@ def test_env_keys_are_never_sent_to_a_non_official_base_url(monkeypatch):
     official = OkxClient(enabled=True, transport=httpx.MockTransport(handler), clock=lambda: NOW)
     assert official.private_available is True
     assert official.api_key == "env-key"
+
+    # Official OKX backup domain (www.okx.reise) is also treated as an official host.
+    from axiom_perp.data.okx import OFFICIAL_BASES
+
+    assert "https://www.okx.reise" in OFFICIAL_BASES
+    alt = OkxClient(base_url="https://www.okx.reise", enabled=True, transport=httpx.MockTransport(handler), clock=lambda: NOW)
+    assert alt.private_available is True
+    assert alt.api_key == "env-key"
