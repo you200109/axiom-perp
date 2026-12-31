@@ -128,8 +128,24 @@ def _direction_summary(
 ) -> dict[str, Any]:
     """Actionable long / short / watch verdict with transparent Chinese reasons."""
     index = analysis.last_index
-    step_ms = max(1, int(analysis.candles["ts"].iloc[min(1, index)]) - int(analysis.candles["ts"].iloc[0])) if len(analysis.candles) > 1 else 60_000
-    last_ts = int(analysis.candles["ts"].iloc[index])
+    candles = analysis.candles
+    if candles is None or len(candles) == 0:
+        # No bars at all: there is nothing to score.  ``last_index`` is 0 in that
+        # case, so reading ``iloc[0]`` below would raise IndexError.
+        return {
+            "action": "watch",
+            "label": "观望",
+            "side": "",
+            "confidence": 0.0,
+            "strategy": "",
+            "reference_entry": 0.0,
+            "reference_stop": 0.0,
+            "reference_target": 0.0,
+            "signal_id": None,
+            "reasons": ["暂无行情数据，无法给出方向判断。"],
+        }
+    step_ms = max(1, int(candles["ts"].iloc[min(1, index)]) - int(candles["ts"].iloc[0])) if len(candles) > 1 else 60_000
+    last_ts = int(candles["ts"].iloc[index])
     latest = None
     for item in signals:
         age_bars = max(0, (last_ts - int(item["time"])) // step_ms)
@@ -237,6 +253,11 @@ def dashboard_payload(
 ) -> dict[str, Any]:
     """Build the ``/api/dashboard`` response body."""
     index = analysis.last_index
+    timestamps = (
+        analysis.candles["ts"].to_numpy(dtype="int64").tolist()
+        if analysis.candles is not None and len(analysis.candles)
+        else []
+    )
     stats = dict(analysis.stats or {})
     live_price = 0.0
     if ticker and float(ticker.get("last", 0.0) or 0.0) > 0:
@@ -303,7 +324,11 @@ def dashboard_payload(
                     "top": round(gap.top, 8),
                     "bottom": round(gap.bottom, 8),
                     "start_time": gap.ts,
-                    "end_time": int(analysis.candles["ts"].iloc[min(index, gap.filled_index if gap.filled_index is not None else index)]),
+                    "end_time": int(
+                        timestamps[min(index, gap.filled_index if gap.filled_index is not None else index)]
+                    )
+                    if timestamps
+                    else int(gap.ts),
                     "label": gap.label,
                     "volume_ratio": round(gap.volume_ratio, 3),
                 }

@@ -188,6 +188,34 @@ class EvolutionConfig(BaseModel):
     min_oos_sharpe: float = 0.0
     min_oos_return_pct: float = -2.0
 
+    @field_validator("trials")
+    @classmethod
+    def _check_trials(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("evolution.trials must be >= 1")
+        return value
+
+    @field_validator("limit")
+    @classmethod
+    def _check_limit(cls, value: int) -> int:
+        if value < 120:
+            raise ValueError("evolution.limit must be >= 120")
+        return value
+
+    @field_validator("interval_minutes")
+    @classmethod
+    def _check_interval(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("evolution.interval_minutes must be >= 1")
+        return value
+
+    @field_validator("min_oos_trades")
+    @classmethod
+    def _check_trades(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("evolution.min_oos_trades must be >= 0")
+        return value
+
 
 class Settings(BaseModel):
     """Root settings document."""

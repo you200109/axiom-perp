@@ -74,6 +74,13 @@ class SettingsPatch(BaseModel):
         }
 
 
+class EvolutionPayload(BaseModel):
+    """Body of ``POST /api/evolution/run`` - one manual self-iteration."""
+
+    seed: int = Field(default=20240101, ge=0)
+    trials: int | None = Field(default=None, ge=1, le=200)
+
+
 class WebhookPayload(BaseModel):
     """TradingView alert body - free-form fields are preserved."""
 

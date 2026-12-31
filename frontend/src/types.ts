@@ -193,6 +193,9 @@ export interface DashboardData {
   signals: Signal[];
   market_notes: string[];
   derivatives?: DerivativesSnapshot;
+  orderbook?: OrderBookSnapshot;
+  gex?: GexSnapshot;
+  footprint?: FootprintSnapshot;
 }
 
 export interface DerivativesSnapshot {
@@ -217,6 +220,254 @@ export interface DerivativesSnapshot {
   };
   liquidation?: Record<string, number | undefined>;
   notes?: string[];
+}
+
+export interface OrderBookBand {
+  band_bps: number;
+  bid_base: number;
+  ask_base: number;
+  bid_notional: number;
+  ask_notional: number;
+  imbalance: number;
+  bid_share: number;
+  bid_levels: number;
+  ask_levels: number;
+}
+
+export interface OrderBookWall {
+  side: 'bid' | 'ask' | string;
+  price: number;
+  size: number;
+  notional: number;
+  distance_bps: number;
+  multiple: number;
+  share: number;
+}
+
+export interface OrderBookCurvePoint {
+  price: number;
+  distance_bps: number;
+  cumulative_base: number;
+  cumulative_notional: number;
+}
+
+export interface OrderBookEvent {
+  kind: 'add' | 'cancel' | string;
+  side: 'bid' | 'ask' | string;
+  price: number;
+  delta_size: number;
+  delta_notional: number;
+  level_size: number;
+  distance_bps: number;
+  ts_ms: number;
+}
+
+export interface OrderBookMonitorSummary {
+  snapshots: number;
+  adds: number;
+  cancels: number;
+  events: number;
+  threshold_notional: number;
+  big_multiplier: number;
+  min_event_notional: number;
+}
+
+export interface OrderBookSnapshot {
+  available: boolean;
+  reason: string | null;
+  source: string;
+  symbol: string;
+  updated_at: number;
+  contract?: string | null;
+  book_id?: number | null;
+  multiplier?: number;
+  price_round?: number | null;
+  mark_price?: number | null;
+  best_bid?: number;
+  best_ask?: number;
+  mid?: number;
+  spread?: number;
+  spread_bps?: number;
+  primary_band_bps?: number;
+  imbalance?: number;
+  bid_share?: number;
+  bias?: 'bid_heavy' | 'ask_heavy' | 'balanced' | string;
+  bid_notional?: number;
+  ask_notional?: number;
+  bid_notional_total?: number;
+  ask_notional_total?: number;
+  total_imbalance?: number;
+  levels?: { bid: number; ask: number };
+  bands?: OrderBookBand[];
+  walls?: OrderBookWall[];
+  bid_walls?: OrderBookWall[];
+  ask_walls?: OrderBookWall[];
+  bid_wall?: OrderBookWall | null;
+  ask_wall?: OrderBookWall | null;
+  bid_curve?: OrderBookCurvePoint[];
+  ask_curve?: OrderBookCurvePoint[];
+  wall_config?: { multiplier: number; min_notional: number };
+  events?: OrderBookEvent[];
+  recent_events?: OrderBookEvent[];
+  monitor?: Partial<OrderBookMonitorSummary>;
+}
+
+export interface GexTopStrike {
+  strike: number;
+  net_gex: number;
+  near_net: number;
+  call_oi: number;
+  put_oi: number;
+}
+
+export interface GexProfileRow {
+  strike: number;
+  net_gex: number;
+  call_gex: number;
+  put_gex: number;
+  near_net: number;
+  call_oi: number;
+  put_oi: number;
+}
+
+export interface GexExpiryRow {
+  expiration_time: number;
+  dte_days: number;
+  net_gex: number;
+  net_gex_per_dollar: number;
+  oi_contracts: number;
+  contracts: number;
+  in_near_term: boolean;
+}
+
+export interface GexFlipByDepth {
+  expiries: number;
+  dte_days: number;
+  ladder: number | null;
+  repriced: number | null;
+  net_gex: number;
+}
+
+export interface GexFlip {
+  ladder: number | null;
+  repriced: number | null;
+  near_ladder: number | null;
+  near_repriced: number | null;
+  primary: number | null;
+  regime: 'positive' | 'negative' | 'at_flip' | 'unknown' | string;
+  method?: string;
+}
+
+export interface GexStats {
+  contracts_total: number;
+  contracts_used: number;
+  contracts_near: number;
+  oi_contracts: number;
+  strikes: number;
+  skipped?: {
+    zero_oi: number;
+    invalid: number;
+    expired: number;
+    missing_multiplier: number;
+  };
+}
+
+export interface GexSnapshot {
+  available: boolean;
+  source: string;
+  underlying?: string | null;
+  symbol?: string;
+  spot?: number;
+  as_of?: number;
+  near_days?: number;
+  reason?: string | null;
+  notes?: string[];
+  units?: string;
+  net_gex?: number;
+  net_gex_per_dollar?: number;
+  call_gex?: number;
+  put_gex?: number;
+  net_gex_near?: number;
+  net_gex_per_dollar_near?: number;
+  call_gex_near?: number;
+  put_gex_near?: number;
+  gamma_sign?: string;
+  near_gamma_sign?: string;
+  near_term?: {
+    days: number;
+    fallback: boolean;
+    expiries: number;
+    expiration_times: number[];
+    net_gex: number;
+    net_gex_per_dollar: number;
+    gamma_sign: string;
+    contracts: number;
+  };
+  flip?: GexFlip;
+  gamma_pin?: number | null;
+  top_strikes?: GexTopStrike[];
+  profile?: GexProfileRow[];
+  expiries?: GexExpiryRow[];
+  flip_by_depth?: GexFlipByDepth[];
+  stats?: GexStats;
+  disclaimer?: string;
+  dealer_assumption?: string;
+}
+
+export interface FootprintLevel {
+  price: number;
+  buy: number;
+  sell: number;
+  total: number;
+  delta: number;
+  imbalance: 'buy' | 'sell' | null;
+  poc: boolean;
+}
+
+export interface FootprintBar {
+  start: number;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  buy_volume: number;
+  sell_volume: number;
+  volume: number;
+  delta: number;
+  cumulative_delta: number;
+  trades: number;
+  poc: number | null;
+  imbalance_count: number;
+  buy_imbalances: number;
+  sell_imbalances: number;
+  levels_truncated: number;
+  levels: FootprintLevel[];
+}
+
+export interface FootprintSnapshot {
+  available: boolean;
+  mode: 'trades' | 'ohlcv_approx' | string;
+  bucket_ms?: number;
+  imbalance_ratio?: number;
+  trades_used?: number;
+  trades_skipped?: number;
+  first_ts?: number | null;
+  last_ts?: number | null;
+  buy_volume?: number;
+  sell_volume?: number;
+  delta?: number;
+  bars?: FootprintBar[];
+  reason?: string | null;
+  disclaimer?: string;
+  source?: string;
+  symbol?: string;
+  contract?: string | null;
+  multiplier?: number;
+  requested_start?: number | null;
+  requested_end?: number | null;
+  pages?: number;
+  partial?: boolean;
+  coverage_pct?: number;
 }
 
 export interface Metrics {

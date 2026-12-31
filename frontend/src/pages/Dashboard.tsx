@@ -37,6 +37,7 @@ import {
 } from '../format';
 import type { DashboardData, DerivativesSnapshot, Signal } from '../types';
 import { MarketChart } from '../components/Charts';
+import { FootprintCard, GexCard, OrderBookCard } from '../components/Microstructure';
 import {
   Badge,
   Button,
@@ -511,6 +512,12 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
                 </div>
               )}
             </Card>
+          </div>
+
+          <div className="micro-grid" aria-label="盘口与期权微观结构">
+            <OrderBookCard data={data.orderbook} />
+            <GexCard data={data.gex} />
+            <FootprintCard data={data.footprint} />
           </div>
         </div>
 

@@ -448,6 +448,21 @@ def test_engine_with_no_enabled_strategies_emits_no_signals(candles):
     assert result.signals == []
 
 
+def test_default_strategies_can_reach_default_confidence_gate(candles_720):
+    """Regression: ifvg / ote used to be mathematically unable to pass 68.
+
+    With only the base + one factor they topped out at 56 / 44, so the two
+    default-enabled families could never fire.  They must now be able to
+    produce signals at the untouched default configuration.
+    """
+    result = SMCEngine().run(candles_720)
+    strategies = {signal.strategy for signal in result.signals}
+    assert {"pb", "smc", "ifvg", "ote"} <= strategies
+    for signal in result.signals:
+        assert signal.confidence >= StrategyConfig().min_confidence
+        assert signal.strategy in {"pb", "smc", "ifvg", "ote"}
+
+
 def test_analysis_last_index_uses_candle_count(candles):
     result = SMCEngine().run(candles.head(10).reset_index(drop=True))
     assert result.last_index == 9

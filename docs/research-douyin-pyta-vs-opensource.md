@@ -113,15 +113,15 @@
 ## 四、对 AXIOM PERP 的具体建议
 
 ### 现状差距
-AXIOM 目前做的是 **SMC 结构分析**（订单块、FVG、结构突破、OTE），这属于"K 线派"的高级形态。**博主方法的 L2/L3/L4 三层（盘口、足迹、Gamma）AXIOM 完全没有**。
+AXIOM 目前做的是 **SMC 结构分析**（订单块、FVG、结构突破、OTE），这属于"K 线派"的高级形态。**博主方法的 L2/L3/L4 三层（盘口、足迹、Gamma）AXIOM 完全没有**。（2026-12-31 更新：三层已按下方第 3–5 条补齐为只读分析与风控上下文，尚未产生任何经显著性闸门验证的信号。）
 
 ### 可落地的增量（按性价比排序）
 
 1. **【高性价比】加成交量分布（Volume Profile）** — ✅ 已落地：`analysis/volume_profile.py` 的 `VolumeProfileCalculator` 用 OHLCV 近似 POC/VAH/VAL（`vp_lookback=96`、`vp_bins=32`、`vp_value_area_pct=0.70`），引擎输出 `volume_profile` 与滚动序列，仪表盘叠加价值区与 POC/VAH/VAL 价格线。
 2. **【高性价比】加累积 delta 近似** — ✅ 已落地：`bar_delta` / `cumulative_delta`（close 在 bar 内位置 + volume），`DeltaDivergenceTracker` 在已确认摆动点上检测看涨/看跌背离并输出强度；仪表盘叠加背离标记与累计 Delta。
-3. **【中】接订单簿深度** — Gate/Binance 都有 REST + WS 深度接口，ccxt 已封装 `fetch_order_book`。可做流动性墙识别、大单挂撤监测。参考 `LiquidityMapperFast` 的热力图算法。
-4. **【中】GEX 卡片** — 接 Binance 欧式期权公开数据算 BTC/ETH 的 dealer GEX 与 gamma flip 位，作为**风控上下文**（正 gamma 时减小仓位、负 gamma 时放宽止盈）。参考 `gammagrid`。
-5. **【低】足迹图** — 需要逐笔成交（aggTrades）+ 高频存储，工程量大。建议先用 1m OHLCV 做近似，验证信号有效性再投入。
+3. **【中】接订单簿深度** — ✅ 已落地：`data/gate_micro.py` + `analysis/order_book.py` 改用 Gate 公共 300 档盘口（`/futures/usdt/order_book`，httpx 缓存 + 失败冷却，`AXIOM_MICROSTRUCTURE=off` 可整体关闭；未走 ccxt `fetch_order_book`），输出价差、±5/10/25/50 bps 分带宽失衡、流动性墙（≥4× 档位平均名义且 ≥5 万美元）与 `OrderBookMonitor` 相邻快照差分得到的大单挂入/撤单事件；`GET /api/orderbook` 与仪表盘“盘口失衡与挂单墙”卡片。热力图未做（`LiquidityMapperFast` 仅作参考）；挂单可撤，事件不等于成交，未作为可交易信号。
+4. **【中】GEX 卡片** — ✅ 已落地：`data/gate_micro.py` + `analysis/gex.py` 取 Gate 期权链（公开 `/options/tickers` + `/options/contracts`，BTC/ETH 等有期权的标的；Binance 期权接口在该网络不可达），输出全期限/近月净 GEX、Call/Put 分项、两种 Gamma 翻转位（阶梯累计过零 `ladder` 与 ±25% 粘性 IV 重定价 `repriced`）、gamma pin 候选；`GET /api/gex` 与仪表盘 GEX 卡，带 `disclaimer` / `dealer_assumption` 声明。Gate 的 `gamma` 经 BS 数值核对为原始 Γ（非 S·Γ），做市商方向为通用启发式。仅作风控上下文：没有生成任何方向信号，也**未**接入仓位/止盈规则，更未过显著性闸门（按第 6 条，若要做成信号必须先过闸门）。
+5. **【低】足迹图** — ✅ 已落地（数据源前提已满足）：Gate `/futures/usdt/trades` 的 `size` 带符号（无 `role` 字段），`analysis/footprint.py` 按 1 分钟桶聚合每价位主动买/卖量、Delta、POC 与单档失衡（≥3×，单档粗规则），`GET /api/footprint` 与仪表盘足迹卡；分页 1000 笔/页，覆盖不足时标记 `partial` / `coverage_pct`，逐笔不可用时回退为路线图建议的 OHLCV 近似（`mode = "ohlcv_approx"`）。逐笔成交落库的高频存储未做。
 6. **【必做】把"随机对照显著性检验"扩展到新因子** — ✅ 已落地：`vp` 策略族（POC 收复 + Delta 背离，默认关闭、需在 `enabled_strategies` 显式启用）与既有策略共用同一随机入场对照，`POST /api/validate`（如 `{"config": {"enabled_strategies": ["vp"]}}`）与 `POST /api/backtest` 可直接检验。**结论以闸门输出为准：未通过显著性检验（p ≥ alpha 或未达第 95 百分位）前不得视为具备 edge。** 任何后续新信号（GEX 等）也必须过这个闸门，否则不许上。
 
 ### 明确不建议做的

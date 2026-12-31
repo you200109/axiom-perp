@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -13,6 +14,7 @@ from ..config import live_trading_allowed
 from ..utils import ms_to_iso, utc_now_ms
 from .schemas import (
     BacktestPayload,
+    EvolutionPayload,
     HealthResponse,
     LiveOrderPayload,
     OptimizePayload,
@@ -24,6 +26,12 @@ from .schemas import (
 from .serializers import dashboard_payload
 
 router = APIRouter(prefix="/api")
+
+# The three microstructure snapshots are independent Gate calls (a cold trades
+# fetch takes seconds), so the dashboard submits them to a small shared pool:
+# total latency is the slowest card instead of the sum.  Every snapshot method
+# swallows its own errors, so ``future.result()`` never raises in practice.
+_MICRO_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="axiom-micro")
 
 
 def _state(request: Request):
@@ -79,7 +87,82 @@ def dashboard(
     payload["derivatives"] = runtime.coinglass.snapshot(
         symbol, runtime.settings.execution.exchange
     )
+    # Microstructure cards (roadmap items 3-5).  Each snapshot degrades to
+    # ``available = False`` with a Chinese reason and never raises.  The
+    # footprint card always reads recent 1-minute buckets of taker flow, so its
+    # granularity does not depend on the chart timeframe; the OHLCV fallback
+    # still uses the chart's candles.
+    futures = {
+        "orderbook": _MICRO_POOL.submit(runtime.order_book_snapshot, symbol),
+        "gex": _MICRO_POOL.submit(runtime.gex_snapshot, symbol),
+        "footprint": _MICRO_POOL.submit(
+            runtime.footprint_snapshot,
+            symbol,
+            timeframe=timeframe,
+            minutes=3,
+            max_pages=3,
+            bucket_ms=60_000,
+        ),
+    }
+    for key, future in futures.items():
+        try:
+            payload[key] = future.result()
+        except Exception as exc:  # pragma: no cover - snapshots already guard
+            payload[key] = {"available": False, "reason": f"微观结构快照失败: {exc}"}
     return payload
+
+
+@router.get("/orderbook")
+def orderbook(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    limit: int = Query(default=300, ge=1, le=300),
+) -> dict[str, Any]:
+    """Order-book depth: spread, band imbalance, liquidity walls, add/cancel events.
+
+    Public Gate futures order book (no key).  Returns ``available = false``
+    plus a Chinese reason when the exchange is unreachable or the feature is
+    disabled through ``AXIOM_MICROSTRUCTURE=off``.
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.order_book_snapshot(symbol, limit=limit)
+
+
+@router.get("/gex")
+def gex(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+) -> dict[str, Any]:
+    """Dealer gamma exposure (GEX) and gamma-flip levels from Gate's option chain.
+
+    Risk context only: GEX describes the volatility structure, not a
+    directional edge (see ``disclaimer`` in the response).
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.gex_snapshot(symbol)
+
+
+@router.get("/footprint")
+def footprint(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+    minutes: int = Query(default=5, ge=1, le=60),
+    bucket_ms: int | None = Query(default=None, ge=1_000, le=3_600_000),
+    max_pages: int = Query(default=4, ge=1, le=10),
+) -> dict[str, Any]:
+    """Footprint bars from Gate taker-signed trades (OHLCV approximation fallback)."""
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    return runtime.footprint_snapshot(
+        symbol,
+        minutes=minutes,
+        bucket_ms=bucket_ms,
+        max_pages=max_pages,
+        timeframe=timeframe or None,
+    )
 
 
 @router.get("/derivatives")
@@ -175,6 +258,34 @@ def paper_state(request: Request) -> dict[str, Any]:
     """Current paper-trading snapshot."""
     runtime = _state(request)
     return runtime.paper_snapshot()
+
+
+# ------------------------------------------------------------------ evolution
+@router.get("/evolution")
+def evolution_status(
+    request: Request, limit: int = Query(default=10, ge=1, le=50)
+) -> dict[str, Any]:
+    """Self-iteration configuration plus the most recent runs."""
+    runtime = _state(request)
+    config = runtime.settings.evolution.model_dump(mode="json")
+    return {
+        "config": config,
+        "runs": runtime.evolution_history(limit=limit),
+    }
+
+
+@router.post("/evolution/run")
+def evolution_run(request: Request, payload: EvolutionPayload) -> dict[str, Any]:
+    """Run one walk-forward self-iteration now and return its report.
+
+    The loop only adopts parameters when every gate passes (significance,
+    out-of-sample trades / Sharpe / return and the parameter plateau).
+    """
+    runtime = _state(request)
+    report = runtime.run_evolution(
+        {"seed": payload.seed, "trials": payload.trials}
+    )
+    return report.to_dict()
 
 
 @router.post("/paper/start")

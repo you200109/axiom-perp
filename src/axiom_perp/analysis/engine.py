@@ -472,6 +472,15 @@ class SMCEngine:
         bearish_bias = bool(
             np.isfinite(ema_fast) and np.isfinite(ema_slow) and ema_fast < ema_slow
         )
+        # Premium/discount position within the recent dealing range (same
+        # logic as ``_premium_discount``): a light confluence factor for the
+        # ifvg/ote setups, which need every agreement they can get.
+        swing_high = structure.recent_swing_high.price if structure.recent_swing_high else 0.0
+        swing_low = structure.recent_swing_low.price if structure.recent_swing_low else 0.0
+        if swing_high > 0 and swing_low > 0 and swing_high > swing_low:
+            price_zone = "premium" if close > (swing_high + swing_low) / 2.0 else "discount"
+        else:
+            price_zone = "unknown"
 
         if "smc" in enabled:
             candidates.extend(
@@ -503,6 +512,8 @@ class SMCEngine:
                     volume_ratio=volume_ratio,
                     bullish_bias=bullish_bias,
                     bearish_bias=bearish_bias,
+                    structure_trend=structure.trend,
+                    price_zone=price_zone,
                 )
             )
         if "ote" in enabled:
@@ -517,7 +528,11 @@ class SMCEngine:
                     buffer=buffer,
                     ote=ote,
                     structure=structure,
+                    fvgs=fvgs,
                     volume_ratio=volume_ratio,
+                    bullish_bias=bullish_bias,
+                    bearish_bias=bearish_bias,
+                    price_zone=price_zone,
                 )
             )
         if "pb" in enabled:
@@ -647,8 +662,17 @@ class SMCEngine:
         volume_ratio: float,
         bullish_bias: bool,
         bearish_bias: bool,
+        structure_trend: str = "neutral",
+        price_zone: str = "unknown",
     ) -> list[Signal]:
-        """Retest of an inverted fair value gap acting as support or resistance."""
+        """Retest of an inverted fair value gap acting as support or resistance.
+
+        Confidence = base 28 + fvg 12 (+ trend 10, volume 6, structure 12,
+        premium/discount 6).  At the default ``min_confidence = 68`` the setup
+        only passes when the EMA bias, structure and volume all agree and price
+        trades on the right side of equilibrium (discount for longs, premium
+        for shorts); a lone retest stays filtered out.
+        """
         out: list[Signal] = []
         for gap in fvgs.gaps:
             if gap.confirmed_index > index:
@@ -669,6 +693,12 @@ class SMCEngine:
                 if bullish_bias:
                     reasons.append("均线方向一致（多头）")
                     factors.append("trend_alignment")
+                if structure_trend == "bullish":
+                    reasons.append("市场结构偏多（高点低点上移）")
+                    factors.append("structure_bos")
+                if price_zone == "discount":
+                    reasons.append("位于交易区间折价区，利于低吸")
+                    factors.append("premium_discount")
                 if volume_ratio > 1.15:
                     factors.append("volume")
                     reasons.append("成交量放大")
@@ -683,6 +713,12 @@ class SMCEngine:
                 if bearish_bias:
                     reasons.append("均线方向一致（空头）")
                     factors.append("trend_alignment")
+                if structure_trend == "bearish":
+                    reasons.append("市场结构偏空（高点低点下移）")
+                    factors.append("structure_bos")
+                if price_zone == "premium":
+                    reasons.append("位于交易区间溢价区，利于高空")
+                    factors.append("premium_discount")
                 if volume_ratio > 1.15:
                     factors.append("volume")
                     reasons.append("成交量放大")
@@ -715,12 +751,24 @@ class SMCEngine:
         buffer: float,
         ote: OTECalculator,
         structure: StructureTracker,
+        fvgs: FVGTracker,
         volume_ratio: float,
+        bullish_bias: bool = False,
+        bearish_bias: bool = False,
+        price_zone: str = "unknown",
     ) -> list[Signal]:
-        """Pullback into the 0.618-0.79 optimal-trade-entry band."""
+        """Pullback into the 0.618-0.79 optimal-trade-entry band.
+
+        Confidence = base 26 + ote 12 (+ volume 6, trend 10, structure 12,
+        premium/discount 6, fvg 12).  The band alone (38) and the band with
+        volume (44) never reach the default ``min_confidence = 68``; a setup
+        needs EMA-trend alignment plus structure agreement (66) and at least
+        one further confluence (discount/premium location or an FVG inside the
+        band) to become actionable.
+        """
         out: list[Signal] = []
-        zone = ote.latest("bullish")
         max_age = max(1, int(self.config.ote_max_age_bars))
+        zone = ote.latest("bullish")
         if zone is not None and zone.end_index <= index and index - zone.end_index <= max_age:
             leg = zone.impulse_high - zone.impulse_low
             if leg > atr * 1.5 and low <= zone.high and high >= zone.low:
@@ -734,6 +782,18 @@ class SMCEngine:
                     if volume_ratio > 1.15:
                         factors.append("volume")
                         reasons.append("成交量放大")
+                    if bullish_bias:
+                        factors.append("trend_alignment")
+                        reasons.append("均线方向一致（多头）")
+                    if structure.trend == "bullish":
+                        factors.append("structure_bos")
+                        reasons.append("市场结构偏多（高点低点上移）")
+                    if price_zone == "discount":
+                        factors.append("premium_discount")
+                        reasons.append("位于交易区间折价区，利于低吸")
+                    if self._band_has_fvg(fvgs, zone.low, zone.high, "bullish", index):
+                        factors.append("fvg")
+                        reasons.append("回调带内存在未失效 FVG，共振")
                     signal = self._build_signal(
                         index=index,
                         ts=ts,
@@ -761,6 +821,18 @@ class SMCEngine:
                     if volume_ratio > 1.15:
                         factors.append("volume")
                         reasons.append("成交量放大")
+                    if bearish_bias:
+                        factors.append("trend_alignment")
+                        reasons.append("均线方向一致（空头）")
+                    if structure.trend == "bearish":
+                        factors.append("structure_bos")
+                        reasons.append("市场结构偏空（高点低点下移）")
+                    if price_zone == "premium":
+                        factors.append("premium_discount")
+                        reasons.append("位于交易区间溢价区，利于高空")
+                    if self._band_has_fvg(fvgs, zone.low, zone.high, "bearish", index):
+                        factors.append("fvg")
+                        reasons.append("回调带内存在未失效 FVG，共振")
                     signal = self._build_signal(
                         index=index,
                         ts=ts,
@@ -775,6 +847,22 @@ class SMCEngine:
                     if signal is not None:
                         out.append(signal)
         return out
+
+    @staticmethod
+    def _band_has_fvg(
+        fvgs: FVGTracker, low: float, high: float, side: str, index: int
+    ) -> bool:
+        """True when a live same-side FVG overlaps the ``[low, high]`` band."""
+        for gap in fvgs.gaps:
+            if gap.confirmed_index > index:
+                continue
+            if gap.effective_side_at(index) != side:
+                continue
+            if gap.status_at(index) not in {"open", "filled"}:
+                continue
+            if gap.bottom <= high and gap.top >= low:
+                return True
+        return False
 
     def _pb_setup(
         self,

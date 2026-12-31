@@ -10,6 +10,14 @@ from .models import (
     normalize_candles,
     rolling_atr,
 )
+from .gate_micro import (
+    GateMicroError,
+    GateMicrostructureClient,
+    gate_contract,
+    microstructure_enabled,
+    option_underlying,
+    parse_option_name,
+)
 from .provider import (
     BinanceFuturesProvider,
     BybitFuturesProvider,
@@ -31,6 +39,8 @@ __all__ = [
     "CcxtProvider",
     "DataProvider",
     "GateFuturesProvider",
+    "GateMicroError",
+    "GateMicrostructureClient",
     "InstrumentSpec",
     "MarketDataService",
     "ProviderError",
@@ -39,8 +49,12 @@ __all__ = [
     "candles_to_records",
     "drop_unclosed_bars",
     "empty_candles",
+    "gate_contract",
     "generate_synthetic_candles",
+    "microstructure_enabled",
     "normalize_candles",
+    "option_underlying",
+    "parse_option_name",
     "rolling_atr",
 ]
 

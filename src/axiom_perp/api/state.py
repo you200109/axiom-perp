@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -9,14 +10,27 @@ from typing import Any
 
 from ..backtest.engine import BacktestEngine, BacktestRequest, BacktestResult
 from ..backtest.validation import observed_metrics, significance_report
+from ..analysis.footprint import (
+    DEFAULT_BUCKET_MS,
+    DEFAULT_IMBALANCE_RATIO,
+    DEFAULT_MAX_BARS,
+    footprint_from_candles,
+    footprint_from_trades,
+)
+from ..analysis.gex import compute_gex_from_payload
+from ..analysis.order_book import OrderBookMonitor, analyze_order_book
 from ..config import VAR_DIR, Settings, load_settings, save_settings
+from ..data.gate_micro import GateMicroError, GateMicrostructureClient, option_underlying
 from ..data.service import MarketDataService
 from ..data.coinglass import CoinGlassClient
 from ..execution.desk import PaperDesk
 from ..execution.live import LiveBroker
+from ..optimize.evolution import EvolutionLoop, EvolutionReport
 from ..optimize.walker import OptimizerResult, WalkForwardOptimizer
 from ..storage.db import Storage
-from ..utils import utc_now_ms
+from ..utils import safe_div, timeframe_to_ms, utc_now_ms
+
+LOGGER = logging.getLogger("axiom.state")
 
 
 def _storage_path():
@@ -32,16 +46,26 @@ class AppState:
         self.settings = settings or load_settings()
         self.data = MarketDataService(self.settings)
         self.coinglass = CoinGlassClient()
+        self.micro = GateMicrostructureClient(
+            timeout=self.settings.data.request_timeout_seconds
+        )
+        self.order_book_monitor = OrderBookMonitor(
+            big_multiplier=5.0, min_event_notional=50_000.0
+        )
         self.storage = storage or Storage(_storage_path())
         self.storage.init_schema()
         self.desk = PaperDesk(self.settings, self.data)
         self.backtest_engine = BacktestEngine(self.settings)
         self.optimizer = WalkForwardOptimizer(self.settings, self.backtest_engine)
+        self.evolution = EvolutionLoop(self.settings, self.data, self.optimizer, self.storage)
         self.live = LiveBroker(self.settings)
         self._lock = threading.RLock()
         self._optimizations: dict[str, OptimizerResult] = {}
+        self._evolution_runs: dict[str, EvolutionReport] = {}
         self._futures: dict[str, Future] = {}
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="axiom-opt")
+        self._evolution_stop = threading.Event()
+        self._evolution_thread: threading.Thread | None = None
         self.webhook_events: list[dict[str, Any]] = []
         self.webhook_times: deque[int] = deque()
         self.webhook_keys: dict[str, int] = {}
@@ -56,6 +80,9 @@ class AppState:
             self.desk.settings = self.settings
             self.backtest_engine.settings = self.settings
             self.optimizer.settings = self.settings
+            self.evolution.settings = self.settings
+            self.evolution.optimizer = self.optimizer
+            self.evolution.data = self.data
             self.live.settings = self.settings
             return self.settings
 
@@ -217,6 +244,238 @@ class AppState:
         with self._lock:
             return self._optimizations.get(run_id)
 
+    # -------------------------------------------------------------- evolution
+    def run_evolution(self, payload: dict[str, Any] | None = None) -> EvolutionReport:
+        """Run one self-iteration synchronously (manual trigger from API/CLI)."""
+        body = dict(payload or {})
+        with self._lock:
+            self.evolution.settings = self.settings
+            self.evolution.data = self.data
+            self.evolution.optimizer = self.optimizer
+        report = self.evolution.run_once(
+            seed=int(body.get("seed", 20240101) or 20240101),
+            trials=body.get("trials"),
+        )
+        with self._lock:
+            self._evolution_runs[report.id] = report
+        if report.adopted:
+            # Reload so the in-memory services pick up the adopted parameters.
+            self.reload_settings()
+        return report
+
+    def evolution_history(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Recent self-iteration runs from storage (newest first)."""
+        return self.evolution.history(limit)
+
+    def start_evolution_scheduler(self) -> None:
+        """Background loop: when ``evolution.enabled`` is on, run periodically."""
+        with self._lock:
+            if self._evolution_thread is not None and self._evolution_thread.is_alive():
+                return
+            if not getattr(self.settings.evolution, "enabled", False):
+                return
+            self._evolution_stop.clear()
+            thread = threading.Thread(
+                target=self._evolution_loop,
+                name="axiom-evolution",
+                daemon=True,
+            )
+            self._evolution_thread = thread
+            thread.start()
+
+    def _evolution_loop(self) -> None:
+        """Run one iteration every ``interval_minutes`` while enabled."""
+        while not self._evolution_stop.is_set():
+            try:
+                if getattr(self.settings.evolution, "enabled", False):
+                    report = self.run_evolution()
+                    LOGGER.info("evolution run %s adopted=%s", report.id, report.adopted)
+            except Exception:  # pragma: no cover - the scheduler must survive
+                LOGGER.exception("evolution run failed")
+            interval = max(1, int(getattr(self.settings.evolution, "interval_minutes", 240)))
+            self._evolution_stop.wait(interval * 60.0)
+
+    # --------------------------------------------------------- microstructure
+    def order_book_snapshot(self, symbol: str, limit: int = 300) -> dict[str, Any]:
+        """Order-book depth, imbalance, walls and add/cancel events (never raises).
+
+        Every call also feeds the :class:`OrderBookMonitor`, so the add/cancel
+        events accumulate between dashboard refreshes.  The result carries
+        ``available = False`` plus a Chinese reason when Gate is unreachable.
+        """
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "gate",
+            "symbol": symbol,
+            "updated_at": utc_now_ms(),
+            "reason": self.micro.reason(),
+            "events": [],
+            "monitor": {},
+        }
+        if not self.micro.enabled:
+            return base
+        try:
+            info = self.micro.contract_info(symbol)
+            multiplier = float(info.get("quanto_multiplier") or 1.0)
+            book = self.micro.order_book(symbol, limit=limit)
+            analysis = analyze_order_book(
+                book.get("bids"),
+                book.get("asks"),
+                multiplier=multiplier,
+                wall_min_notional=50_000.0,
+            )
+            with self._lock:
+                events = self.order_book_monitor.observe(
+                    book,
+                    multiplier=multiplier,
+                    now_ms=int(book.get("updated_at") or utc_now_ms()),
+                )
+                summary = self.order_book_monitor.summary()
+            base.update(analysis)
+            base.update(
+                {
+                    "available": bool(analysis.get("available")),
+                    "source": "gate",
+                    "symbol": symbol,
+                    "contract": book.get("contract"),
+                    "book_id": book.get("book_id"),
+                    "updated_at": int(book.get("updated_at") or base["updated_at"]),
+                    "multiplier": multiplier,
+                    "price_round": info.get("order_price_round"),
+                    "mark_price": info.get("mark_price"),
+                    "events": [event.to_dict() for event in events[:10]],
+                    "recent_events": [
+                        event.to_dict() for event in self.order_book_monitor.recent(20)
+                    ],
+                    "monitor": summary,
+                }
+            )
+            if not analysis.get("available"):
+                base["reason"] = analysis.get("reason")
+            return base
+        except GateMicroError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the dashboard
+            base["reason"] = f"订单簿分析失败: {exc}"
+            return base
+
+    def gex_snapshot(self, symbol: str) -> dict[str, Any]:
+        """Dealer gamma exposure (risk context only) from Gate's option chain."""
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "gate_options",
+            "underlying": option_underlying(symbol),
+            "symbol": symbol,
+            "as_of": utc_now_ms() // 1000,
+            "reason": self.micro.reason(),
+            "notes": [],
+        }
+        if not self.micro.enabled:
+            return base
+        try:
+            chain = self.micro.option_chain(option_underlying(symbol))
+            result = compute_gex_from_payload(chain, now_s=float(base["as_of"]))
+            result["symbol"] = symbol
+            result["source"] = "gate_options"
+            return result
+        except GateMicroError as exc:
+            base["reason"] = str(exc)
+            return base
+        except Exception as exc:  # noqa: BLE001 - never break the dashboard
+            base["reason"] = f"GEX 计算失败: {exc}"
+            return base
+
+    def footprint_snapshot(
+        self,
+        symbol: str,
+        *,
+        minutes: int = 5,
+        bucket_ms: int | None = None,
+        max_pages: int | None = None,
+        timeframe: str | None = None,
+    ) -> dict[str, Any]:
+        """Footprint bars from Gate taker-signed trades, OHLCV approximation as fallback."""
+        if bucket_ms is None:
+            bucket_ms = timeframe_to_ms(timeframe or "1m")
+        base: dict[str, Any] = {
+            "available": False,
+            "source": "gate",
+            "symbol": symbol,
+            "mode": "trades",
+            "reason": self.micro.reason(),
+        }
+        trades_error: str | None = None
+        if self.micro.enabled:
+            try:
+                payload = self.micro.trades(symbol, minutes=minutes, max_pages=max_pages)
+                info = self.micro.contract_info(symbol)
+                multiplier = float(info.get("quanto_multiplier") or 1.0)
+                result = footprint_from_trades(
+                    payload.get("trades") or [],
+                    multiplier=multiplier,
+                    bucket_ms=bucket_ms,
+                    imbalance_ratio=DEFAULT_IMBALANCE_RATIO,
+                    max_bars=DEFAULT_MAX_BARS,
+                )
+                if result.get("available"):
+                    window_ms = max(1, int(payload["requested_end"]) - int(payload["requested_start"]))
+                    first_ts = payload.get("first_ts")
+                    last_ts = payload.get("last_ts")
+                    coverage = (
+                        safe_div(max(0, int(last_ts) - int(first_ts)), window_ms) * 100.0
+                        if first_ts is not None and last_ts is not None
+                        else 0.0
+                    )
+                    result.update(
+                        {
+                            "source": "gate",
+                            "symbol": symbol,
+                            "contract": payload.get("contract"),
+                            "multiplier": multiplier,
+                            "requested_start": int(payload["requested_start"]),
+                            "requested_end": int(payload["requested_end"]),
+                            "pages": int(payload.get("pages", 0)),
+                            "partial": bool(payload.get("partial")),
+                            "coverage_pct": round(min(coverage, 100.0), 1),
+                        }
+                    )
+                    return result
+                trades_error = result.get("reason")
+            except GateMicroError as exc:
+                trades_error = str(exc)
+            except Exception as exc:  # noqa: BLE001 - fall through to the approximation
+                trades_error = f"足迹聚合失败: {exc}"
+        else:
+            trades_error = base["reason"]
+
+        # Fallback: close-location delta proxy on OHLCV (roadmap item 5).
+        try:
+            tf = timeframe or self.settings.trading.timeframe
+            frame = self.data.candles(symbol, tf, limit=120)
+            fallback = footprint_from_candles(
+                frame,
+                bucket_ms=bucket_ms,
+                max_bars=DEFAULT_MAX_BARS,
+                imbalance_ratio=DEFAULT_IMBALANCE_RATIO,
+            )
+            fallback["symbol"] = symbol
+            fallback["source"] = f"{self.data.source}_ohlcv"
+            fallback["reason"] = (
+                f"逐笔成交不可用（{trades_error}），已回退为 OHLCV 近似 Delta。"
+                if trades_error
+                else fallback.get("reason")
+            )
+            fallback["partial"] = False
+            fallback["coverage_pct"] = 100.0
+            fallback["requested_start"] = None
+            fallback["requested_end"] = None
+            fallback["pages"] = 0
+            return fallback
+        except Exception as exc:  # noqa: BLE001 - never break the API
+            base["reason"] = f"足迹数据不可用: {trades_error or exc}"
+            return base
+
     # ------------------------------------------------------------------ paper
     def paper_snapshot(self) -> dict[str, Any]:
         """Current paper-trading state."""
@@ -252,6 +511,9 @@ class AppState:
 
         threading.Thread(target=_run, name="axiom-warmup", daemon=True).start()
 
+        # Self-iteration scheduler (no-op unless ``evolution.enabled`` is on).
+        self.start_evolution_scheduler()
+
     # -------------------------------------------------------------- webhooks
     def allow_webhook(self, now_ms: int, limit: int = 15, window_ms: int = 180_000) -> bool:
         """Mirror TradingView's own 15-alerts-per-3-minutes ceiling."""
@@ -278,11 +540,22 @@ class AppState:
     def shutdown(self) -> None:
         """Release the thread pool and the SQLite handle."""
         try:
+            self._evolution_stop.set()
+            thread = self._evolution_thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
+        except Exception:  # pragma: no cover
+            pass
+        try:
             self.desk.stop()
         except Exception:  # pragma: no cover - shutdown must never raise
             pass
         try:
             self._pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # pragma: no cover
+            pass
+        try:
+            self.micro.close()
         except Exception:  # pragma: no cover
             pass
         try:

@@ -65,34 +65,6 @@ def drop_unclosed_bars(
     return keep.reset_index(drop=True)
 
 
-def drop_unclosed_bars(
-    frame: pd.DataFrame,
-    timeframe: str,
-    now_ms: int | None = None,
-) -> pd.DataFrame:
-    """Remove candles whose period has not elapsed yet.
-
-    Every exchange REST endpoint (Binance ``/fapi/v1/klines``, Bybit
-    ``/v5/market/kline``, Gate ``/api/v4/futures/usdt/candlesticks``) and
-    ccxt's ``fetch_ohlcv`` return the *currently forming* bar as the last
-    element.  Keeping it would feed incomplete data into the analysis engine
-    and, worse, into a backtest - a look-ahead of unknown size.
-
-    A bar is considered closed when ``ts + timeframe_ms <= now``.
-    """
-    if frame is None or frame.empty:
-        return frame
-    step = timeframe_to_ms(timeframe)
-    if step <= 0:
-        return frame
-    now = int(now_ms if now_ms is not None else utc_now_ms())
-    keep = frame[frame["ts"].astype("int64") + step <= now]
-    if len(keep) < 2:
-        # Never strip the frame down to nothing - keep the original data.
-        return frame
-    return keep.reset_index(drop=True)
-
-
 def candles_to_records(frame: pd.DataFrame) -> list[list[float]]:
     """Convert a candle frame into the compact ``[ts, o, h, l, c, v]`` wire format."""
     if frame is None or frame.empty:

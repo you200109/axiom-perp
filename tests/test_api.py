@@ -97,6 +97,14 @@ def test_dashboard_endpoint_returns_synthetic_analysis(app_client):
     assert isinstance(body["signals"], list)
     assert body["market_notes"]
     assert body["derivatives"]["available"] is False
+    # Microstructure cards are always present and degrade gracefully.
+    assert body["orderbook"]["available"] is False
+    assert body["orderbook"]["reason"]
+    assert body["gex"]["available"] is False
+    assert body["gex"]["reason"]
+    assert body["footprint"]["available"] is True
+    assert body["footprint"]["mode"] == "ohlcv_approx"
+    assert body["footprint"]["bars"]
 
 
 def test_dashboard_uses_default_symbol_when_query_empty(app_client):
