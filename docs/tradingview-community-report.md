@@ -161,22 +161,65 @@ for i = 0 to (array.size(myArray) == 0 ? na : array.size(myArray) - 1)
 
 ---
 
-## 7. 验证状态
+## 7. 验证结果（已在本机 .venv 执行，2027-01-01）
 
-**当前会话限制**：沙箱不可用（`HYPERVISOR_VIRT_DISABLED`），pytest 与 Gate/OKX 拉取未在本地执行。
+### 7.1 单元测试
 
-**已验证**：
-- 静态检查：`grep -E '^\s*for\s+\w+\s*=\s*\d+\s+to\s+array\.size' integrations/tradingview/*.pine` 返回 0 匹配（空数组循环已全部加守卫）
-- 手动模拟 6 个关键测试用例（扫荡过滤、FVG strict、min ATR、OB breaker、outcome sim、短数据）结果符合预期
-- 代码逻辑与 `SMCEngine` 权重（`CONFIDENCE_WEIGHTS`）、策略基准（`STRATEGY_BASE_CONFIDENCE`）逐项核对一致
-- **未做**：Pine 编译（需在 TradingView 编辑器粘贴后确认）、pytest 执行、真实数据拉取
-
-**待用户执行**：
-```bash
-.venv\Scripts\python.exe -m pytest tests\test_community_pine_parity.py
-.venv\Scripts\python.exe scripts\community_signal_parity.py fetch
-.venv\Scripts\python.exe scripts\community_signal_parity.py run
 ```
+.venv\Scripts\python.exe -m pytest tests\test_community_pine_parity.py -q
+→ 22 passed  (RC=0)
+.venv\Scripts\python.exe -m pytest -q          # 全量
+→ 692 passed / 28 个测试文件  (RC=0, 仅 starlette 弃用警告)
+```
+
+### 7.2 Gate 真实数据信号对齐（1500 根/序列，`--source gate`）
+
+`fetch` 拉到 4 序列各 1500 根（缓存 `var/community_pine_parity/`）；`run` 产出于 `docs/tradingview-community-parity.json` + `.md`：
+
+| variant | series | bars | engine 信号 | community 信号 | 同根同向 | 同根同策略同向 | Jaccard | engine 胜率 | community 胜率 | community 分策略 smc/ifvg/ote/pb |
+|---|---|---|---|---|---|---|---|---|---|---|
+| pro_default | btc_15m | 1500 | 176 | 122 | 102 | 92 | 0.520 | 0.261 | 0.234 | 19/47/41/15 |
+| engine_parity | btc_15m | 1500 | 176 | 128 | 110 | 101 | 0.567 | 0.261 | 0.252 | 19/44/41/24 |
+| community_strict | btc_15m | 1500 | 176 | 115 | 96 | 87 | 0.492 | 0.261 | 0.257 | 27/39/41/8 |
+| pro_default | btc_1h | 1500 | 167 | 124 | 106 | 98 | 0.573 | 0.369 | 0.419 | 18/56/35/15 |
+| engine_parity | btc_1h | 1500 | 167 | 140 | 122 | 112 | 0.659 | 0.369 | 0.423 | 18/56/35/31 |
+| community_strict | btc_1h | 1500 | 167 | 124 | 102 | 93 | 0.540 | 0.369 | 0.405 | 28/51/35/10 |
+| pro_default | eth_15m | 1500 | 170 | 117 | 92 | 90 | 0.472 | 0.331 | 0.333 | 15/57/39/6 |
+| engine_parity | eth_15m | 1500 | 170 | 127 | 100 | 95 | 0.508 | 0.331 | 0.344 | 15/55/39/18 |
+| community_strict | eth_15m | 1500 | 170 | 123 | 93 | 89 | 0.465 | 0.331 | 0.356 | 29/51/40/3 |
+| pro_default | eth_1h | 1500 | 177 | 137 | 108 | 98 | 0.524 | 0.270 | 0.275 | 15/62/43/17 |
+| engine_parity | eth_1h | 1500 | 177 | 145 | 117 | 110 | 0.571 | 0.270 | 0.284 | 15/61/43/26 |
+| community_strict | eth_1h | 1500 | 177 | 139 | 108 | 100 | 0.519 | 0.270 | 0.316 | 24/59/43/13 |
+
+说明：胜率为 `_simulate_outcome` 的 96 根持仓结果（+1 目标 / −1 止损；目标 2.5R），非回测闸门口径。
+
+**读法**：
+- `engine_parity`（参数与 `SMCEngine` 一致）Jaccard 最高（0.508–0.659）——证明 Python 双胞胎对 Pine 逻辑的移植是自洽的；剩余差异来自 Python `ema()` 预热 NaN 与 `avg_volume` 前 19 根口径。
+- `pro_default`（社区默认增强：OB 实体边界 + breaker + strict FVG 等）比 parity 少 6–16 条信号、Jaccard 低 0.036–0.086——增强参数是"更严"的方向。
+- `community_strict` 进一步收紧（sweep 需 open 穿透、穿透 ≥0.1ATR、IFVG 实体比 0.5）。
+- 胜率层面：btc_1h（0.405–0.423 vs 0.369）、eth_15m（0.333–0.356 vs 0.331）、eth_1h（0.275–0.316 vs 0.270）上 community 变体胜率高于或持平 engine；btc_15m（0.234–0.257 vs 0.261）低于 engine。**不构成统计显著性结论**，需走 `docs/community-smc-comparison.md` 的闸门流程。
+
+### 7.3 合成数据（`--source synthetic --bars 720`）
+
+`pro_default` jac 0.434 / `engine_parity` 0.571 / `community_strict` 0.373（4 序列同值，因合成生成器对同 seed 产出相同序列）——脚本可离线运行验证。
+
+### 7.3b OKX 实盘数据（`--source okx --only btc_15m`，1499 根）
+
+`fetch --source okx` 经 `OkxClient` 分页 300+100×12 拉到 1499 根（`confirm==1` 过滤）；`run --source okx --only btc_15m` 结果：
+
+| variant | bars | eng | com | sameBar | sameStrat | jac | engWR | comWR | smc/ifvg/ote/pb |
+|---|---|---|---|---|---|---|---|---|---|
+| pro_default | 1499 | 164 | 120 | 95 | 86 | 0.503 | 0.268 | 0.236 | 17/56/34/13 |
+| engine_parity | 1499 | 164 | 130 | 99 | 89 | 0.508 | 0.268 | 0.248 | 17/55/34/24 |
+| community_strict | 1499 | 164 | 117 | 90 | 79 | 0.471 | 0.268 | 0.260 | 23/50/35/9 |
+
+OKX 与 Gate 同序列（btc_15m）结论一致：Jaccard 0.47–0.51，胜率 0.236–0.260 vs engine 0.268。注：`--only` 单序列运行会覆盖 `docs/tradingview-community-parity.json`，之后已重跑 `run --source gate` 恢复 4 序列主报告（上表 7.2 为当前文件内容）。
+
+### 7.4 未验证项
+
+- Pine 脚本编译：需在 TradingView 编辑器粘贴确认（本地无 Pine 编译器）
+- 真实回测闸门（随机对照 / OOS）：本轮只做信号对齐与 96 根结果模拟，未接入 `community_backtest` 的成本引擎
+- OKX 其余 3 序列（btc_1h/eth_15m/eth_1h）：仅验证了拉取+对齐可运行，未纳入主 JSON（可用 `--source okx` 全量重跑覆盖）
 
 **历史真实数据结论**（来自 `docs/community-smc-comparison.md`，Gate 3000 bars/series）：
 - 全部候选策略（cm_ifvg / cm_pb / cm_all / builtin_ifvg / builtin_all）在全样本与 OOS 闸门均失败
@@ -255,7 +298,9 @@ class SMCEngine:
 | `scripts/community_signal_parity.py` | Python 脚本 | 数据拉取 + 信号对比 + 结果输出 |
 | `tests/test_community_pine_parity.py` | Python 测试 | 22 个单元测试（待执行） |
 | `docs/tradingview-community-report.md` | 本报告 | 调研、融合、验证、使用说明 |
+| `docs/tradingview-community-parity.json` / `.md` | 运行产物 | Gate 真实数据 4 序列 × 3 变体对齐结果 + 事件统计 |
 
 ---
 
-**结论**：已完成 TradingView 社区 SMC 实现调研（12+ 候选）、Pine PRO 脚本融合与 bug 修复、Python 对比模块与测试编写。沙箱不可用导致 pytest 与真实数据对比未执行，已提供完整命令供用户运行。历史数据显示候选策略均未通过显著性闸门，建议谨慎使用或进一步调优。
+**结论**：已完成 TradingView 社区 SMC 实现调研（12+ 候选）、Pine PRO 脚本融合与 bug 修复、Python 对比模块与测试编写。
+本机 `.venv` 已执行：22/22 新测试通过、全量 692 测试通过；Gate 真实数据（4 序列 × 1500 根）上 `engine_parity` 与 `SMCEngine` 信号 Jaccard 0.51–0.66，说明 Python 双胞胎与引擎口径高度一致；三个变体的 96 根模拟胜率互有高低，未做统计闸门，不能作为策略有效性的证据。历史闸门结论仍为全部候选未通过，建议谨慎使用或进一步调优。

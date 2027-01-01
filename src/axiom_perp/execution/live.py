@@ -428,6 +428,11 @@ class LiveBroker:
         # through ``engine_state`` so a restart never re-arms a latched halt.
         self._risk_state = LiveRiskState()
         self._risk_lock = threading.RLock()
+        # Cached OKX position mode (``{"hedged": bool, "info": {...}}``), filled
+        # by :meth:`fetch_position_mode` / :meth:`verify_permissions`.  Empty
+        # means "not yet looked up": OKX accounts default to one-way net mode, so
+        # an unknown mode is treated as net (the only mode ``reduceOnly`` works in).
+        self._position_mode: dict[str, Any] = {}
         # Optional Storage (set by AppState) used to persist the risk state.
         self.storage: Any = None
 
@@ -556,6 +561,7 @@ class LiveBroker:
             "leverage_applied": {key: float(value) for key, value in self._applied_leverage.items()},
         }
         if self.is_okx:
+            position_mode = self._position_mode
             extra.update(
                 {
                     "okx": {
@@ -570,6 +576,19 @@ class LiveBroker:
                         "time_sync_tolerance_ms": OKX_TIME_SYNC_TOLERANCE_MS,
                         "cancel_all_note": (
                             "OKX 无 cancelAllOrders 能力，此处用 open orders + algo 挂单逐批撤单实现。"
+                        ),
+                        "position_mode": (
+                            "net（单向持仓，未查询，按 OKX 默认）"
+                            if not position_mode
+                            else (
+                                "long_short（双向持仓）"
+                                if position_mode.get("hedged")
+                                else "net（单向持仓）"
+                            )
+                        ),
+                        "reduce_only_note": (
+                            "OKX 的 reduceOnly / closeFraction 仅在单向持仓（net）账户可用；"
+                            "双向持仓账户需显式 posSide，本实现会直接拒绝此类订单。"
                         ),
                     }
                 }
@@ -1001,20 +1020,48 @@ class LiveBroker:
         """OKX position mode: ``net`` (one-way) vs ``long_short`` (hedged).
 
         Backed by ``privateGetAccountConfig``; a venue without the call reports
-        ``{"hedged": False, "info": {}, "supported": False}``.
+        ``{"hedged": False, "info": {}, "supported": False}``.  The result is
+        cached on the broker because it decides whether ``reduceOnly`` may be
+        sent (OKX only accepts it in net mode) and every order may need it.
         """
+        cached = self._position_mode
+        if cached:
+            return _serialisable(cached)
         exchange = self._client()
         try:
             payload = exchange.fetch_position_mode()
         except Exception as exc:
             raise LiveExchangeError(f"读取持仓模式失败：{exc}") from exc
         if not isinstance(payload, dict):
-            return {"hedged": False, "info": {}, "supported": False}
-        return {
-            "hedged": bool(payload.get("hedged")),
-            "info": _serialisable(payload.get("info") or {}),
-            "supported": True,
-        }
+            mode = {"hedged": False, "info": {}, "supported": False}
+        else:
+            mode = {
+                "hedged": bool(payload.get("hedged")),
+                "info": _serialisable(payload.get("info") or {}),
+                "supported": True,
+            }
+        self._position_mode = mode
+        return _serialisable(mode)
+
+    def _net_mode(self) -> bool:
+        """True when OKX ``reduceOnly`` may be used for this account.
+
+        OKX only honours ``reduceOnly`` on FUTURES/SWAP accounts in **net**
+        (one-way) position mode; in ``long_short`` mode the parameter is
+        rejected and closing is expressed with ``side`` + ``posSide``.  The
+        mode is read once and cached; an unreadable mode is treated as net
+        because that is OKX's default and ``reduce_only`` orders (closing /
+        protective) would otherwise fail on a net account.
+        """
+        if not self.is_okx:
+            return True
+        if not self._position_mode:
+            try:
+                self.fetch_position_mode()
+            except Exception as exc:  # noqa: BLE001 - unknown mode: assume net
+                LOGGER.warning("持仓模式未知，按单向持仓（net）处理：%s", exc)
+                return True
+        return not bool(self._position_mode.get("hedged"))
 
     def verify_permissions(self) -> dict[str, Any]:
         """Probe what the configured key can do without placing an order.
@@ -1116,7 +1163,10 @@ class LiveBroker:
         self, request: LiveOrderRequest, client_order_id: str, spec: InstrumentSpec | None = None
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"clientOrderId": client_order_id}
-        if request.reduce_only:
+        if request.reduce_only and self._net_mode():
+            # OKX: "reduceOnly" is only accepted on FUTURES/SWAP in net (one-way)
+            # position mode; a long_short (hedged) account rejects it and closes
+            # with side + posSide instead.  See ``_net_mode`` and the report.
             params["reduceOnly"] = True
         if self.is_okx:
             # OKX attaches TP/SL atomically to the entry order.
@@ -1321,6 +1371,25 @@ class LiveBroker:
                 status="rejected",
             )
 
+        if self.is_okx and not self._net_mode():
+            # OKX long_short (hedged) accounts reject "reduceOnly" and need an
+            # explicit posSide on every order; neither is expressible here, so
+            # refuse before spending a request that the exchange would bounce.
+            if request.reduce_only:
+                return LiveOrderResult(
+                    ok=False,
+                    reason=(
+                        "OKX 双向持仓（long_short）账户不支持 reduceOnly，平仓需显式 posSide；"
+                        "请把账户切为单向持仓（net）模式。"
+                    ),
+                    client_order_id=client_order_id,
+                    status="rejected",
+                )
+            LOGGER.warning(
+                "OKX 账户为双向持仓（long_short）模式：本实现未发送 posSide，"
+                "开仓单可能被交易所拒绝（51000），建议改用单向持仓（net）账户。"
+            )
+
         try:
             exchange = self._client()
             spec = self.spec_for(request.symbol)
@@ -1506,12 +1575,28 @@ class LiveBroker:
                 ok=False, reason=reason, client_order_id=client_order_id, status="rejected"
             )
         if self.is_okx:
-            # OKX conditional (algo) orders cannot carry "reduceOnly"; closing is
-            # expressed with closeFraction=1, which also makes ccxt omit "sz".
+            # OKX conditional (algo) orders: net (one-way) mode closes with
+            # closeFraction="1", which ccxt pairs with "reduceOnly" so it omits
+            # "sz" — OKX requires reduceOnly=true whenever closeFraction is used
+            # with posSide=net.  A long_short (hedged) account rejects both
+            # reduceOnly and closeFraction, and closing there needs an explicit
+            # posSide the order request does not carry: refuse instead of
+            # sending a known-invalid order.
+            if not self._net_mode():
+                return LiveOrderResult(
+                    ok=False,
+                    reason=(
+                        "OKX 双向持仓（long_short）账户不支持 reduceOnly/closeFraction，"
+                        "保护单需要显式 posSide；请把账户切为单向持仓（net）模式。"
+                    ),
+                    client_order_id=client_order_id,
+                    status="rejected",
+                )
             params: dict[str, Any] = {
                 "clientOrderId": client_order_id,
                 "tdMode": self.margin_mode,
                 "closeFraction": "1",
+                "reduceOnly": True,
             }
         else:
             params = {"clientOrderId": client_order_id, "reduceOnly": True}

@@ -435,6 +435,29 @@ class SMCEngine:
             analysis, close, high, low, volume, atr, ema_fast, ema_slow, structure
         )
         analysis.notes = self._build_notes(analysis, structure)
+        # 新策略族钩子：延迟导入避免循环依赖（strategies_new 会 from .engine import Analysis）。
+        # 仅当 enabled_strategies 含新族名时启用，旧四族路径完全不变。
+        from .strategies_new import NEW_STRATEGY_NAMES, NewStrategyAdapter, NewStrategyConfig
+
+        enabled = {str(name).lower() for name in self.config.enabled_strategies}
+        new_enabled = enabled & set(NEW_STRATEGY_NAMES)
+        if new_enabled:
+            suite = NewStrategyConfig.from_strategy_config(self.config)
+            suite.enabled = tuple(sorted(new_enabled))
+            adapter = NewStrategyAdapter(
+                self.config,
+                suite_config=suite,
+                funding_by_symbol=getattr(self, "_funding_by_symbol", None),
+            )
+            new_analysis = adapter.run(candles, symbol, timeframe)
+            analysis.signals = sorted(
+                list(analysis.signals) + list(new_analysis.signals),
+                key=lambda item: (item.index, -item.confidence),
+            )
+            analysis.stats = {
+                **(analysis.stats or {}),
+                "new_families": (new_analysis.stats or {}).get("families", {}),
+            }
         return analysis
 
     # -------------------------------------------------------------- setup logic

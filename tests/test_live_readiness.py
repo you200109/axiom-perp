@@ -82,6 +82,9 @@ class FakeExchange:
             }
         }
         self.precisionMode = 4  # TICK_SIZE
+        # Default to OKX's one-way (net) account; individual tests flip it.
+        self.position_mode_payload: dict = {"hedged": False, "info": {"posMode": "net_mode"}}
+        self.position_mode_calls = 0
 
     # ccxt surface used by LiveBroker
     def load_markets(self):
@@ -144,6 +147,10 @@ class FakeExchange:
 
     def close(self):
         return None
+
+    def fetch_position_mode(self):
+        self.position_mode_calls += 1
+        return dict(self.position_mode_payload)
 
 
 def _fake_broker(monkeypatch, *, price=100.0, equity=10_000.0, spec=None, **trading):
@@ -560,3 +567,101 @@ def test_api_live_endpoints_are_403_when_locked(app_client):
     heartbeats = app_client.get("/api/live/heartbeats")
     assert heartbeats.status_code == 200
     assert heartbeats.json()["heartbeats"] == []
+
+
+# ------------------------------------------------------------- OKX position mode
+def test_okx_net_mode_sends_reduce_only_for_closing_orders(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch, price=100.0)
+    # 1 contract = contractSize (0.01 BTC) -> 50 contracts = 50 USDT notional.
+    result = broker.close_position("BTC/USDT:USDT", quantity=50.0)
+    assert result.ok is True
+    params = exchange.orders[0]["params"]
+    assert params["reduceOnly"] is True
+    assert params["tdMode"] == "cross"
+
+
+def test_okx_long_short_mode_rejects_reduce_only_orders(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch, price=100.0)
+    exchange.position_mode_payload = {"hedged": True, "info": {"posMode": "long_short_mode"}}
+    result = broker.close_position("BTC/USDT:USDT", quantity=50.0)
+    assert result.ok is False
+    assert result.status == "rejected"
+    assert "long_short" in result.reason
+    assert exchange.orders == []  # refused before any network call
+
+
+def test_okx_long_short_mode_rejects_protective_orders(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch, price=100.0)
+    exchange.position_mode_payload = {"hedged": True, "info": {"posMode": "long_short_mode"}}
+    results = broker.place_protective_orders(
+        symbol="BTC/USDT:USDT",
+        position_side="long",
+        quantity=50.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+    )
+    assert len(results) == 2
+    assert all(item.ok is False for item in results)
+    assert all(item.status == "rejected" for item in results)
+    assert exchange.orders == []
+
+
+def test_okx_long_short_mode_still_allows_opening_orders_with_warning(
+    monkeypatch, caplog
+):
+    broker, exchange = _fake_broker(monkeypatch, price=100.0)
+    exchange.position_mode_payload = {"hedged": True, "info": {"posMode": "long_short_mode"}}
+    with caplog.at_level("WARNING", logger="axiom_perp.execution.live"):
+        result = broker.place_order(
+            LiveOrderRequest(
+                symbol="BTC/USDT:USDT", side="buy", quantity=50.0, stop_loss=90.0
+            )
+        )
+    # The venue is still allowed to answer; the operator is warned instead.
+    assert result.ok is True
+    assert any("long_short" in record.message for record in caplog.records)
+
+
+def test_okx_conditional_uses_close_fraction_and_reduce_only(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch, price=100.0)
+    results = broker.place_protective_orders(
+        symbol="BTC/USDT:USDT",
+        position_side="long",
+        quantity=50.0,
+        stop_loss=90.0,
+        client_order_id_prefix="axiomtest",
+    )
+    assert len(results) == 1
+    assert results[0].ok is True
+    params = exchange.orders[0]["params"]
+    assert params["closeFraction"] == "1"
+    assert params["reduceOnly"] is True
+    assert params["tdMode"] == "cross"
+    assert params["stopLossPrice"] == pytest.approx(90.0)
+
+
+def test_fetch_position_mode_is_cached(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch)
+    first = broker.fetch_position_mode()
+    second = broker.fetch_position_mode()
+    assert first["hedged"] is False
+    assert first is not second  # a fresh copy, never the live dict
+    assert exchange.position_mode_calls == 1  # the second read used the cache
+
+
+def test_position_mode_unknown_is_treated_as_net(monkeypatch):
+    broker, _exchange = _fake_broker(monkeypatch)
+    broker._position_mode = {}
+    assert broker._net_mode() is True
+    broker._position_mode = {"hedged": True, "supported": True}
+    assert broker._net_mode() is False
+
+
+def test_diagnostics_reports_position_mode_and_reduce_only_note(monkeypatch):
+    broker, exchange = _fake_broker(monkeypatch)
+    broker._position_mode = {"hedged": True, "supported": True}
+    extra = broker.diagnostics()["okx"]
+    assert "long_short" in extra["position_mode"]
+    assert "reduceOnly" in extra["reduce_only_note"]
+    broker._position_mode = {}
+    assert "net" in broker.diagnostics()["okx"]["position_mode"]
