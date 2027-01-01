@@ -9,16 +9,16 @@
     "default_symbol": "ETH/USDT:USDT",
     "timeframe": "15m",
     "risk_per_trade_pct": 1,
-    "max_leverage": 3,
+    "max_leverage": 100,
     "max_drawdown_pct": 15,
     "daily_loss_limit_pct": 3,
     "max_open_positions": 2
   },
   "strategy": {
-    "min_confidence": 68,
-    "min_rr": 1.8,
+    "min_confidence": 70.0,
+    "min_rr": 2.0,
     "target_rr": 2.5,
-    "swing_length": 5,
+    "swing_length": 4.0,
     "equal_level_tolerance_atr": 0.15,
     "order_block_lookback": 12,
     "ote_start": 0.618,
@@ -34,21 +34,26 @@
       "ifvg",
       "smc",
       "ote"
-    ]
+    ],
+    "vp_lookback": 96,
+    "vp_bins": 32,
+    "vp_value_area_pct": 0.7,
+    "vp_divergence_min_strength": 0.05,
+    "vp_structure_lookback": 6
   },
   "execution": {
     "mode": "paper",
     "starting_equity": 10000,
     "fee_bps": 4,
     "slippage_bps": 1.5,
-    "funding_rate_bps": 1,
+    "funding_rate_bps": 0.01,
     "live_trading_enabled": false,
-    "exchange": "gate",
+    "exchange": "okx",
     "funding_interval_bars": 32
   },
   "data": {
     "provider": "auto",
-    "fallback_synthetic": true,
+    "fallback_synthetic": false,
     "request_timeout_seconds": 8,
     "cache_ttl_seconds": 8
   },
