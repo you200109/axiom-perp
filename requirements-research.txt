@@ -1,0 +1,13 @@
+# 研究依赖：用于社区 SMC 对照与回测验证
+# 安装：.venv\Scripts\pip install -r requirements-research.txt
+
+# ===== 已集成到项目 =====
+# smartmoneyconcepts==0.0.27  -- SMC 指标库（MIT，2387★），已安装于 .venv
+# quantstats==0.0.86           -- 策略统计报告（Apache-2.0，8196★），已安装
+
+# ===== 候选未安装（可按需 pip install）=====
+# pandas-ta>=0.3.14b0          -- 技术指标库（MIT，~5000★），含部分 SMC 指标
+# ta-lib>=0.4.28               -- 低层技术分析（BSD-style），需预编译二进制
+# backtrader>=1.9.78           -- 事件驱动回测（GPLv3+，~13000★），许可证限制商用
+# vectorbt>=0.27               -- 向量化回测（Apache-2.0，~4500★）
+# pyalgotrade>=0.20            -- 事件驱动回测（Apache-2.0，~2200★）

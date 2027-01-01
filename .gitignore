@@ -15,3 +15,9 @@ var/
 
 pytest-of-*/
 frontend/*.tsbuildinfo
+
+# local scratch / tooling state (never commit)
+.serena/
+outputs_tmp/
+tests/_pytest_new*.log
+config/settings.backup-*.json
