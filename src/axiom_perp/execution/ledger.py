@@ -96,6 +96,7 @@ class Ledger:
         signal_id: str = "",
         confidence: float = 0.0,
         reasons: list[str] | None = None,
+        trailing_atr: float = 0.0,
     ) -> Position:
         """Register a filled entry, charging the entry fee immediately."""
         position_id = self.next_id("pos")
@@ -119,6 +120,10 @@ class Ledger:
             entry_index=entry_index,
             fees_paid=fee,
             mark_price=entry_price,
+            trailing_atr=float(trailing_atr or 0.0),
+            # Cross-margin liquidation needs the account equity snapshot; refresh
+            # it after the entry fee has been debited (self.equity includes it).
+            account_equity=self.equity,
             signal_id=signal_id,
             confidence=confidence,
             reasons=list(reasons or []),
@@ -237,9 +242,17 @@ class Ledger:
         return charged
 
     def mark_to_market(self, price: float) -> None:
-        """Update the mark price of every open position."""
+        """Update the mark price (and cross-margin equity snapshot) of every open position.
+
+        ``account_equity`` is the equity that backs the position in cross mode:
+        total equity *excluding the position's own unrealized PnL* (including it
+        would double-count the loss the liquidation price is solving for).
+        """
         for position in self.positions.values():
             position.mark_price = price
+        equity = self.equity
+        for position in self.positions.values():
+            position.account_equity = equity - position.unrealized_pnl()
 
     def snapshot(self, ts: int, benchmark: float | None = None) -> dict[str, Any]:
         """Append a point to the equity curve and return it."""
