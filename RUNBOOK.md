@@ -14,7 +14,7 @@
 |---|------|------|------|
 | 1 | `execution.live_trading_enabled = true` | `config/settings.json`（持久化设置） | 进程内开关 |
 | 2 | `AXIOM_ENABLE_LIVE=1` | 环境变量 | 进程级开关；**只能收紧，不能单独放行** |
-| 3 | `execution.mode = \"live\"` | `config/settings.json` | 执行模式 |
+| 3 | `execution.mode = "live"` | `config/settings.json` | 执行模式 |
 | 4 | 交易所凭据存在 | 环境变量 | `AXIOM_API_KEY`、`AXIOM_API_SECRET`；OKX 另需 `AXIOM_API_PASSPHRASE`。`AXIOM_EXCHANGE` 可覆盖 `execution.exchange` |
 
 环境变量单独打开（例如只设 `AXIOM_ENABLE_LIVE=1`）不会放行：`config.live_trading_allowed()` 要求持久化设置与环境变量**同时**为真。
@@ -36,7 +36,7 @@
 ### 1.1 只读检查（默认 dry-run，不会下单）
 
 ```powershell
-.venv\\Scripts\\python.exe scripts\\live_readiness_check.py
+.venv\Scripts\python.exe scripts\live_readiness_check.py
 ```
 
 脚本依次检查：硬锁状态 → 密钥是否配置（只报告是否存在，不打印值）→ 连通性 → 时间同步 → 合约规格（tick/步长/最小量/最小名义/最大杠杆/合约乘数）→ 私有只读（余额/持仓）→ 权限核验（只读 Key 不应具备交易权限）→ 风控预演（只算不下单）→ 测试网演练（`--rehearse` 时才执行）。
@@ -44,7 +44,7 @@
 把检查单留档：
 
 ```powershell
-.venv\\Scripts\\python.exe scripts\\live_readiness_check.py --json var\\live-readiness-YYYYMMDD.json
+.venv\Scripts\python.exe scripts\live_readiness_check.py --json var\live-readiness-YYYYMMDD.json
 ```
 
 预期结果（全部通过时 `--json` 写出的 `ok` 为 `true`，`counts.fail == 0`）：
@@ -64,8 +64,8 @@
 前置条件：`AXIOM_TESTNET=true`，凭据是**测试网/模拟盘**的 Key（不是主网 Key）。
 
 ```powershell
-$env:AXIOM_TESTNET = \"true\"
-.venv\\Scripts\\python.exe scripts\\live_readiness_check.py --rehearse
+$env:AXIOM_TESTNET = "true"
+.venv\Scripts\python.exe scripts\live_readiness_check.py --rehearse
 ```
 
 演练只会在测试网发**一笔远离市价的限价单**，然后核对：挂单可见 → 撤单 → 查单状态为已撤 → 不再出现在挂单中。`AXIOM_TESTNET` 未开启时 `--rehearse` 会被拒绝（不会向真实交易所发单）。
@@ -86,10 +86,10 @@ $env:AXIOM_TESTNET = \"true\"
 ### 1.4 单元测试
 
 ```powershell
-.venv\\Scripts\\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest -q
 ```
 
-本线程新增 `tests/test_live_readiness.py`（**31 项**，含 8 项 OKX 持仓模式专项）+ `tests/test_live_readiness_script.py`（6 项），全部离线、不触网、不改任何开关。当前（2027-01-01 09:36）全量 `.venv\\Scripts\\python.exe -m pytest -q -p no:cacheprovider` → **rc=0，692 项收集全过**（此前一轮 684/5 的 `test_community_detector` 失败已被并发线程修复）。四文件聚焦跑（`tests/test_execution.py tests/test_api.py tests/test_live_readiness.py tests/test_live_readiness_script.py`）同样 rc=0。数字若已变动以你本机实跑为准。
+本线程新增 `tests/test_live_readiness.py`（**31 项**，含 8 项 OKX 持仓模式专项）+ `tests/test_live_readiness_script.py`（6 项），全部离线、不触网、不改任何开关。当前（2027-01-01 09:36）全量 `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` → **rc=0，692 项收集全过**（此前一轮 684/5 的 `test_community_detector` 失败已被并发线程修复）。四文件聚焦跑（`tests/test_execution.py tests/test_api.py tests/test_live_readiness.py tests/test_live_readiness_script.py`）同样 rc=0。数字若已变动以你本机实跑为准。
 
 ---
 
@@ -98,10 +98,10 @@ $env:AXIOM_TESTNET = \"true\"
 ### 2.1 启动 API 服务
 
 ```powershell
-.venv\\Scripts\\python.exe -m axiom_perp.cli serve --host 127.0.0.1 --port 8000
+.venv\Scripts\python.exe -m axiom_perp.cli serve --host 127.0.0.1 --port 8000
 ```
 
-（或 `.venv\\Scripts\\axiom.exe serve --port 8000`。）
+（或 `.venv\Scripts\axiom.exe serve --port 8000`。）
 
 启动后先看状态，确认仍是锁定态：
 
@@ -151,7 +151,7 @@ curl http://127.0.0.1:8000/api/live/diagnostics
 4. 通过界面或 API 打开持久化设置：
 
    ```powershell
-   curl -X PUT http://127.0.0.1:8000/api/settings -H \"Content-Type: application/json\" -d \"{\\\"execution\\\":{\\\"live_trading_enabled\\\":true}}\"
+   curl -X PUT http://127.0.0.1:8000/api/settings -H "Content-Type: application/json" -d "{\"execution\":{\"live_trading_enabled\":true}}"
    ```
 
    或 `axiom settings set --set execution.live_trading_enabled=true`；
@@ -182,7 +182,7 @@ curl http://127.0.0.1:8000/api/live/diagnostics
 查询：
 
 ```powershell
-curl \"http://127.0.0.1:8000/api/live/heartbeats?limit=50\"
+curl "http://127.0.0.1:8000/api/live/heartbeats?limit=50"
 ```
 
 或直接读库：`SELECT created_at, snapshot_json FROM live_heartbeats ORDER BY created_at DESC LIMIT 50;`
