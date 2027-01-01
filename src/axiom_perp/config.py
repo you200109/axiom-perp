@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .utils import deep_merge
 
@@ -32,7 +32,16 @@ class TradingConfig(BaseModel):
     default_symbol: str = "BTC/USDT:USDT"
     timeframe: str = "15m"
     risk_per_trade_pct: float = 1.0
-    max_leverage: float = 3.0
+    # 全仓永续（cross margin）。用户口径：杠杆范围 10x–100x。
+    #   * max_leverage 是风险上限：名义价值 ≤ 权益 × max_leverage
+    #     （等价于 止损距离% ≥ 单笔风险% / max_leverage）。
+    #   * leverage_min / leverage_max 是允许使用的杠杆档位区间。
+    # 仓位仍由单笔风险预算 ÷ 止损距离决定，所以 1% 风险下每笔实际亏损仍被止损
+    # 锁死在 1% 权益。
+    max_leverage: float = 100.0
+    leverage_min: float = 10.0
+    leverage_max: float = 100.0
+    margin_mode: str = "cross"
     max_drawdown_pct: float = 15.0
     daily_loss_limit_pct: float = 3.0
     max_open_positions: int = 1
@@ -44,12 +53,47 @@ class TradingConfig(BaseModel):
             raise ValueError("risk_per_trade_pct must be in (0, 100]")
         return value
 
+    @field_validator("leverage_min")
+    @classmethod
+    def _check_leverage_min(cls, value: float) -> float:
+        value = 10.0 if value is None else float(value)
+        if not 10.0 <= value <= 100.0:
+            raise ValueError("leverage_min must be within [10, 100]")
+        return value
+
+    @field_validator("leverage_max")
+    @classmethod
+    def _check_leverage_max(cls, value: float) -> float:
+        value = 100.0 if value is None else float(value)
+        if not 10.0 <= value <= 100.0:
+            raise ValueError("leverage_max must be within [10, 100]")
+        return value
+
+    @field_validator("margin_mode")
+    @classmethod
+    def _check_margin_mode(cls, value: str) -> str:
+        value = (value or "cross").strip().lower()
+        if value not in {"cross", "isolated"}:
+            raise ValueError("margin_mode must be one of: cross, isolated")
+        return value
+
     @field_validator("max_leverage")
     @classmethod
     def _check_leverage(cls, value: float) -> float:
-        if not 1 <= value <= 125:
-            raise ValueError("max_leverage must be within [1, 125]")
+        # 严格拒绝 [10, 100] 之外的值（不再把旧值静默 clamp 成 10，否则
+        # 「保存越界杠杆」会被悄悄改写成另一个数而不是报错）。
+        value = float(value)
+        if not 10.0 <= value <= 100.0:
+            raise ValueError("max_leverage must be within [10, 100]")
         return value
+
+    @model_validator(mode="after")
+    def _check_leverage_band(self) -> "TradingConfig":
+        if self.leverage_min > self.leverage_max:
+            raise ValueError("leverage_min must be <= leverage_max")
+        if not (self.leverage_min <= self.max_leverage <= self.leverage_max):
+            raise ValueError("max_leverage must be within [leverage_min, leverage_max]")
+        return self
 
 
 class StrategyConfig(BaseModel):
@@ -66,9 +110,18 @@ class StrategyConfig(BaseModel):
     max_hold_bars: int = 96
     stop_buffer_atr: float = 0.18
     break_even_after_r: float = 1.0
+    # ATR 移动止盈止损：>0 时在每根 K 线用「入场时 ATR × 倍数」从最优价回撤追踪止损。
+    trailing_stop_atr: float = 3.0
     sweep_lookback: int = 6
     signal_cooldown_bars: int = 6
     ote_max_age_bars: int = 72
+    # Candidate fix (default OFF, opt-in): credit the EMA trend alignment that
+    # the PB setup already requires as a confidence factor.  With the legacy
+    # scoring PB tops out at 68 (24 base + 14 order_block + 12 structure_bos +
+    # 6 volume + 12 FVG), so it can never reach ``min_confidence = 70``.
+    # Enable only after the candidate passes the random-entry gate; see
+    # docs/strategy-improvement-report.md and config/candidates/.
+    pb_credit_trend_alignment: bool = False
     vp_lookback: int = 96
     vp_bins: int = 32
     vp_value_area_pct: float = 0.70
@@ -138,7 +191,9 @@ class ExecutionConfig(BaseModel):
     funding_rate_bps: float = 1.0
     funding_interval_bars: int = 32
     live_trading_enabled: bool = False
-    exchange: str = "gate"
+    # 默认交易所：欧易 OKX（永续 = SWAP；实盘走 ccxt okx，需 passphrase，
+    # 模拟盘用 x-simulated-trading）。AXIOM_EXCHANGE 环境变量仍可覆盖。
+    exchange: str = "okx"
 
     @field_validator("mode")
     @classmethod
