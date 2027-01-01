@@ -62,9 +62,15 @@ CREATE TABLE IF NOT EXISTS engine_state (
     value      TEXT,
     updated_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS live_heartbeats (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    snapshot_json TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_runs_kind ON runs(kind, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_backtests_created ON backtests(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_optimizations_created ON optimizations(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_live_heartbeats_created ON live_heartbeats(created_at DESC);
 """
 
 
@@ -272,4 +278,37 @@ class Storage:
     def get_state(self, key: str, default: str = "") -> str:
         rows = self._query("SELECT value FROM engine_state WHERE key=?", (key,))
         return rows[0]["value"] if rows else default
+
+    # ------------------------------------------------------- live heartbeats
+    def save_live_heartbeat(self, snapshot: dict[str, Any], created_at: int = 0) -> None:
+        """Persist one live equity/heartbeat snapshot (secret-free payload)."""
+        self._execute(
+            "INSERT INTO live_heartbeats(snapshot_json, created_at) VALUES(?,?)",
+            (json.dumps(snapshot, ensure_ascii=False), created_at),
+        )
+
+    def list_live_heartbeats(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Most recent live heartbeat snapshots, newest first."""
+        rows = self._query(
+            "SELECT id, snapshot_json, created_at FROM live_heartbeats "
+            "ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                snapshot = json.loads(row["snapshot_json"])
+            except (TypeError, ValueError):
+                snapshot = {}
+            result.append(
+                {"id": row["id"], "created_at": row["created_at"], "snapshot": snapshot}
+            )
+        return result
+
+    def latest_live_heartbeat(self) -> dict[str, Any] | None:
+        """The newest live heartbeat snapshot (``None`` when none was recorded)."""
+        rows = self.list_live_heartbeats(limit=1)
+        return rows[0] if rows else None
+
+
 
