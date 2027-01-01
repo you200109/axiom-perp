@@ -78,7 +78,28 @@
 - 每根 K 线最多发出 1 条最高置信度信号（同分比 RR），并按 `strategy:side` 冷却 6 根、IFVG 额外按缺口冷却；`price` 按 `syminfo.mintick` 稳定量化，配合后端 `event_key()` 去重与 15 条/3 分钟限流。
 - 图表绘制 FVG/IFVG、OB、流动性池、OTE 区间、BOS/CHoCH、扫流动性标记以及信号标签与止损虚线。
 
-## 6. 常见问题
+## 6. PRO 版本（`axiom_smc_pro.pine`）
+
+增强版 SMC 告警脚本，在基线版本基础上新增：
+
+- **社区融合参数（输入组 4）**：
+  - `obUseBody`：OB 用实体边界（vs 全影线）
+  - `obMitMode`：OB 缓解模式（`wick` 触及 / `ce` 50% 中线）
+  - `useBreaker`：OB 翻转为 Breaker 块
+  - `fvgStrict`：FVG 需中间 K 线收盘超越缺口远端
+  - `sweepRequireOpen`：扫荡需 open 穿透流动性池
+  - `sweepPenetration`：扫荡穿透深度阈值（ATR 倍数）
+  - `ifvgBodyRatio`：IFVG 翻转需实体比例阈值
+  - `pbCreditTrend`：PB 信号认可趋势方向
+- **FVG ATR/成交量过滤**（输入组 3）：`minFvgAtr`、`minFvgVol`
+- **可选 HTF EMA 过滤**：`useHtfFilter` + `htfBiasTf`（15m/1h/4h/1d）
+- **修复 Pine v6 空数组 for 循环 bug**：所有循环使用 `(array.size(X) == 0 ? na : array.size(X) - 1)` 安全边界
+
+用法与基线版本相同，告警 JSON 格式一致。
+
+---
+
+## 7. 常见问题
 
 - **401 Webhook 密钥校验失败**：脚本「Webhook 密钥」与后端 `AXIOM_TV_WEBHOOK_SECRET` 不一致，或后端未设置该环境变量。
 - **403 来源 IP 不在白名单内**：`AXIOM_TV_ALLOWED_IPS` 未包含 TradingView 告警出口 IP（或其反向代理 IP）。
