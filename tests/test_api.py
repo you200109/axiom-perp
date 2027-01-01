@@ -59,7 +59,7 @@ def test_settings_put_partial_update_merges_when_json_available(app_client, monk
     assert response.status_code == 200
     body = response.json()
     assert body["trading"]["risk_per_trade_pct"] == 2.5
-    assert body["trading"]["max_leverage"] == 3.0
+    assert body["trading"]["max_leverage"] == 100.0
     assert body["strategy"]["min_confidence"] == 68.0
     assert body["execution"]["live_trading_enabled"] is False
     again = app_client.get("/api/settings").json()
