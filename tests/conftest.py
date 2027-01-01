@@ -75,7 +75,9 @@ def tmp_storage(tmp_path):
 
 @pytest.fixture
 def synthetic_settings():
-    settings = load_settings()
+    # Use default settings rather than load_settings() so a developer's local
+    # config/settings.json overrides do not change expected risk parameters.
+    settings = default_settings()
     settings.data.provider = "synthetic"
     settings.data.fallback_synthetic = True
     settings.execution.mode = "paper"
