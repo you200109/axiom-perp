@@ -197,7 +197,7 @@ if barstate.isconfirmed
         // 流动性池聚类（equal highs / swing high）
         bool merged = false
         float tol = equalTolAtr * math.max(atrVal, 1e-9)
-        for i = 0 to array.size(liqPrice) - 1
+        for i = 0 to (array.size(liqPrice) == 0 ? na : array.size(liqPrice) - 1)
             if not merged and array.get(liqSide, i) == 1 and array.get(liqSweptBar, i) == -1 and math.abs(array.get(liqPrice, i) - ph) <= tol
                 float newPrice = (array.get(liqPrice, i) + ph) / 2.0
                 array.set(liqPrice, i, newPrice)
@@ -233,7 +233,7 @@ if barstate.isconfirmed
 
         bool mergedLow = false
         float tolLow = equalTolAtr * math.max(atrVal, 1e-9)
-        for i = 0 to array.size(liqPrice) - 1
+        for i = 0 to (array.size(liqPrice) == 0 ? na : array.size(liqPrice) - 1)
             if not mergedLow and array.get(liqSide, i) == -1 and array.get(liqSweptBar, i) == -1 and math.abs(array.get(liqPrice, i) - pl) <= tolLow
                 float newLow = (array.get(liqPrice, i) + pl) / 2.0
                 array.set(liqPrice, i, newLow)
@@ -312,7 +312,7 @@ if barstate.isconfirmed
         box.new(bar_index, gapTop, bar_index + 20, gapBot, border_color = color.new(colFvg, 15), bg_color = colFvg, border_width = 1)
 
     // 4) FVG 生命周期：filled -> invalidated -> inverted (IFVG)
-    for i = 0 to array.size(fvgTop) - 1
+    for i = 0 to (array.size(fvgTop) == 0 ? na : array.size(fvgTop) - 1)
         if array.get(fvgBar, i) < bar_index
             int orig = array.get(fvgOrigSide, i)
             bool filled = array.get(fvgFilled, i)
@@ -341,13 +341,13 @@ if barstate.isconfirmed
             array.set(fvgInverted, i, inverted)
 
     // 5) OB 缓释（确认后下一根 K 线回踩即视为 mitigated）
-    for i = 0 to array.size(obTop) - 1
+    for i = 0 to (array.size(obTop) == 0 ? na : array.size(obTop) - 1)
         if array.get(obBar, i) < bar_index and array.get(obMitBar, i) == -1
             if (array.get(obSide, i) == 1 and low <= array.get(obTop, i)) or (array.get(obSide, i) == -1 and high >= array.get(obBottom, i))
                 array.set(obMitBar, i, bar_index)
 
     // 6) 流动性扫除：wick 越过且收盘回到池内
-    for i = 0 to array.size(liqPrice) - 1
+    for i = 0 to (array.size(liqPrice) == 0 ? na : array.size(liqPrice) - 1)
         if array.get(liqBar, i) < bar_index and array.get(liqSweptBar, i) == -1
             float lp = array.get(liqPrice, i)
             if array.get(liqSide, i) == 1 and high > lp and close < lp
@@ -381,7 +381,7 @@ if barstate.isconfirmed
         if smcOk
             float baseStop = lastSweepPrice
             int obIdx = -1
-            for i = 0 to array.size(obSide) - 1
+            for i = 0 to (array.size(obSide) == 0 ? na : array.size(obSide) - 1)
                 if array.get(obSide, i) == smcSide and array.get(obBar, i) <= bar_index
                     // _nearest_block 取同向 OB 中 confirmed_index 最大者（最新）
                     if obIdx == -1 or array.get(obBar, i) > array.get(obBar, obIdx)
@@ -406,7 +406,7 @@ if barstate.isconfirmed
 
     // ── IFVG：反向缺口回踩并收盘站回有效侧 ──
     if enableIfvg
-        for i = 0 to array.size(fvgTop) - 1
+        for i = 0 to (array.size(fvgTop) == 0 ? na : array.size(fvgTop) - 1)
             if array.get(fvgBar, i) < bar_index and array.get(fvgInverted, i) and bar_index - array.get(fvgSigBar, i) >= cooldownBars and low <= array.get(fvgTop, i) and high >= array.get(fvgBottom, i)
                 int effSide = -array.get(fvgOrigSide, i)
                 bool touches = (effSide == 1 and close > array.get(fvgTop, i)) or (effSide == -1 and close < array.get(fvgBottom, i))
@@ -459,12 +459,12 @@ if barstate.isconfirmed
 
     // ── PB：趋势内回踩订单块后突破区块边界 ──
     if enablePb
-        for i = 0 to array.size(obTop) - 1
+        for i = 0 to (array.size(obTop) == 0 ? na : array.size(obTop) - 1)
             int pbSide = array.get(obSide, i)
             bool pbTrendOk = pbSide == 1 ? (bullBias and structTrend == "bullish" and allowLong and close > array.get(obTop, i)) : (bearBias and structTrend == "bearish" and allowShort and close < array.get(obBottom, i))
             if array.get(obBar, i) <= bar_index and array.get(obMitBar, i) != -1 and bar_index - array.get(obMitBar, i) <= 16 and pbTrendOk
                 bool confluent = false
-                for g = 0 to array.size(fvgTop) - 1
+                for g = 0 to (array.size(fvgTop) == 0 ? na : array.size(fvgTop) - 1)
                     // _confluent_gap：有效方向与 PB 同向（未反转取原方向，反转取反方向），且不与 OB 重叠的无效缺口排除
                     int gEff = array.get(fvgInverted, g) ? -array.get(fvgOrigSide, g) : array.get(fvgOrigSide, g)
                     bool gValid = array.get(fvgInverted, g) or not array.get(fvgInvalid, g)
@@ -493,8 +493,8 @@ if barstate.isconfirmed
             array.set(lastSigBar, keyIdx, bar_index)
             emitSignal(bestSide, bestEntry, bestStop, bestConf, bestStrat, bestMsg)
 
-    // 9) 有界裁剪，保持图表对象与内存稳定
-    if array.size(fvgTop) > 24
+    // 9) 有界裁剪，保持图表对象与内存稳定（while：同一根 K 线可能同时确认高点与低点、新增 2 个流动性池）
+    while array.size(fvgTop) > 24
         array.shift(fvgTop)
         array.shift(fvgBottom)
         array.shift(fvgOrigSide)
@@ -503,14 +503,14 @@ if barstate.isconfirmed
         array.shift(fvgInvalid)
         array.shift(fvgInverted)
         array.shift(fvgSigBar)
-    if array.size(obTop) > 16
+    while array.size(obTop) > 16
         array.shift(obTop)
         array.shift(obBottom)
         array.shift(obSide)
         array.shift(obBar)
         array.shift(obStartBar)
         array.shift(obMitBar)
-    if array.size(liqPrice) > 40
+    while array.size(liqPrice) > 40
         array.shift(liqPrice)
         array.shift(liqSide)
         array.shift(liqTouches)

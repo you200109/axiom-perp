@@ -1,0 +1,2542 @@
+{
+  "meta": {
+    "generated_at": "2027-01-01 07:38:42",
+    "bars": 3000,
+    "trials": 200,
+    "seed": 20240101,
+    "alpha": 0.05,
+    "data": "Gate USDT perpetual public REST via axiom_perp.data.provider.GateFuturesProvider",
+    "elapsed_s": 240.8
+  },
+  "engine": [
+    {
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "library": {
+        "name": "smartmoneyconcepts",
+        "version": "0.0.27",
+        "repo": "https://github.com/joshyattridge/smart-money-concepts",
+        "license": "MIT",
+        "swing_length": 3,
+        "range_percent": 0.01,
+        "causal": false
+      },
+      "swings": {
+        "axiom": 446,
+        "library": 539,
+        "library_phantom_endpoints": 2,
+        "matched": 442,
+        "precision": 0.82,
+        "recall": 0.991,
+        "price_max_abs_diff": 0.0,
+        "library_unmatched": 97,
+        "library_unmatched_examples": [
+          {
+            "index": 32,
+            "kind": "low",
+            "price": 59263.4,
+            "genuine": true
+          },
+          {
+            "index": 33,
+            "kind": "high",
+            "price": 59661.5,
+            "genuine": true
+          },
+          {
+            "index": 69,
+            "kind": "high",
+            "price": 61280.0,
+            "genuine": true
+          },
+          {
+            "index": 71,
+            "kind": "low",
+            "price": 60898.0,
+            "genuine": true
+          },
+          {
+            "index": 92,
+            "kind": "low",
+            "price": 60415.1,
+            "genuine": true
+          }
+        ]
+      },
+      "structure": {
+        "axiom": 196,
+        "library": 196,
+        "matched": 168,
+        "same_bar": 155,
+        "kind_agree": 111,
+        "tolerance_bars": 3,
+        "precision": 0.8571,
+        "recall": 0.8571,
+        "level_diff_median_atr": 3.761140670147215e-06,
+        "level_diff_max_atr": 2.1555238660863365,
+        "library_lookahead_events": 186
+      },
+      "fvg": {
+        "axiom": 562,
+        "library": 562,
+        "matched": 562,
+        "precision": 1.0,
+        "recall": 1.0,
+        "library_only": 0,
+        "axiom_only_without_body_filter": 0,
+        "axiom_only_other": 0,
+        "mitigation_compared": 562,
+        "mitigation_agreement": 1.0,
+        "top_max_abs_diff": 0.0,
+        "bottom_max_abs_diff": 0.0
+      },
+      "order_blocks": {
+        "axiom": 196,
+        "library": 31,
+        "matched": 20,
+        "precision": 0.6452,
+        "recall": 0.102,
+        "mean_iou": 0.6549423458926111,
+        "median_strength_pct": 29.109631538391113
+      },
+      "liquidity": {
+        "axiom": 533,
+        "library": 133,
+        "matched": 133,
+        "precision": 1.0,
+        "recall": 0.2495,
+        "pip_range": 206.807,
+        "mean_abs_level_diff": 18.055263157894835,
+        "axiom_sweeps": 481,
+        "library_sweeps": 117,
+        "sweep_coincidence": 75
+      },
+      "series": "btc_15m",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m"
+    },
+    {
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "library": {
+        "name": "smartmoneyconcepts",
+        "version": "0.0.27",
+        "repo": "https://github.com/joshyattridge/smart-money-concepts",
+        "license": "MIT",
+        "swing_length": 3,
+        "range_percent": 0.01,
+        "causal": false
+      },
+      "swings": {
+        "axiom": 465,
+        "library": 539,
+        "library_phantom_endpoints": 2,
+        "matched": 459,
+        "precision": 0.8516,
+        "recall": 0.9871,
+        "price_max_abs_diff": 0.0,
+        "library_unmatched": 80,
+        "library_unmatched_examples": [
+          {
+            "index": 23,
+            "kind": "low",
+            "price": 78010.6,
+            "genuine": true
+          },
+          {
+            "index": 26,
+            "kind": "high",
+            "price": 78294.0,
+            "genuine": true
+          },
+          {
+            "index": 459,
+            "kind": "high",
+            "price": 76740.0,
+            "genuine": true
+          },
+          {
+            "index": 460,
+            "kind": "low",
+            "price": 76012.1,
+            "genuine": true
+          },
+          {
+            "index": 475,
+            "kind": "high",
+            "price": 76932.1,
+            "genuine": true
+          }
+        ]
+      },
+      "structure": {
+        "axiom": 213,
+        "library": 201,
+        "matched": 181,
+        "same_bar": 167,
+        "kind_agree": 120,
+        "tolerance_bars": 3,
+        "precision": 0.9005,
+        "recall": 0.8498,
+        "level_diff_median_atr": 2.8938634402842895e-06,
+        "level_diff_max_atr": 2.535534410684408,
+        "library_lookahead_events": 190
+      },
+      "fvg": {
+        "axiom": 571,
+        "library": 570,
+        "matched": 570,
+        "precision": 1.0,
+        "recall": 0.9982,
+        "library_only": 0,
+        "axiom_only_without_body_filter": 1,
+        "axiom_only_other": 0,
+        "mitigation_compared": 570,
+        "mitigation_agreement": 1.0,
+        "top_max_abs_diff": 0.0,
+        "bottom_max_abs_diff": 0.0
+      },
+      "order_blocks": {
+        "axiom": 213,
+        "library": 39,
+        "matched": 25,
+        "precision": 0.641,
+        "recall": 0.1174,
+        "mean_iou": 0.8078925634954559,
+        "median_strength_pct": 25.02992820739746
+      },
+      "liquidity": {
+        "axiom": 536,
+        "library": 131,
+        "matched": 131,
+        "precision": 1.0,
+        "recall": 0.2444,
+        "pip_range": 465.71500000000003,
+        "mean_abs_level_diff": 44.04734613549571,
+        "axiom_sweeps": 468,
+        "library_sweeps": 116,
+        "sweep_coincidence": 65
+      },
+      "series": "btc_1h",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h"
+    },
+    {
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "library": {
+        "name": "smartmoneyconcepts",
+        "version": "0.0.27",
+        "repo": "https://github.com/joshyattridge/smart-money-concepts",
+        "license": "MIT",
+        "swing_length": 3,
+        "range_percent": 0.01,
+        "causal": false
+      },
+      "swings": {
+        "axiom": 442,
+        "library": 557,
+        "library_phantom_endpoints": 2,
+        "matched": 435,
+        "precision": 0.781,
+        "recall": 0.9842,
+        "price_max_abs_diff": 0.0,
+        "library_unmatched": 122,
+        "library_unmatched_examples": [
+          {
+            "index": 32,
+            "kind": "low",
+            "price": 1654.0,
+            "genuine": true
+          },
+          {
+            "index": 35,
+            "kind": "high",
+            "price": 1664.48,
+            "genuine": true
+          },
+          {
+            "index": 48,
+            "kind": "low",
+            "price": 1692.8,
+            "genuine": true
+          },
+          {
+            "index": 52,
+            "kind": "high",
+            "price": 1702.13,
+            "genuine": true
+          },
+          {
+            "index": 92,
+            "kind": "low",
+            "price": 1686.06,
+            "genuine": true
+          }
+        ]
+      },
+      "structure": {
+        "axiom": 184,
+        "library": 199,
+        "matched": 162,
+        "same_bar": 146,
+        "kind_agree": 104,
+        "tolerance_bars": 3,
+        "precision": 0.8141,
+        "recall": 0.8804,
+        "level_diff_median_atr": 4.516783550653656e-06,
+        "level_diff_max_atr": 1.9691891973428037,
+        "library_lookahead_events": 181
+      },
+      "fvg": {
+        "axiom": 575,
+        "library": 575,
+        "matched": 575,
+        "precision": 1.0,
+        "recall": 1.0,
+        "library_only": 0,
+        "axiom_only_without_body_filter": 0,
+        "axiom_only_other": 0,
+        "mitigation_compared": 575,
+        "mitigation_agreement": 1.0,
+        "top_max_abs_diff": 0.0,
+        "bottom_max_abs_diff": 0.0
+      },
+      "order_blocks": {
+        "axiom": 184,
+        "library": 25,
+        "matched": 15,
+        "precision": 0.6,
+        "recall": 0.0815,
+        "mean_iou": 0.7876455369772846,
+        "median_strength_pct": 28.1886043548584
+      },
+      "liquidity": {
+        "axiom": 536,
+        "library": 140,
+        "matched": 140,
+        "precision": 1.0,
+        "recall": 0.2612,
+        "pip_range": 4.8354,
+        "mean_abs_level_diff": 0.4192542898995644,
+        "axiom_sweeps": 492,
+        "library_sweeps": 126,
+        "sweep_coincidence": 88
+      },
+      "series": "eth_15m",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m"
+    },
+    {
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "library": {
+        "name": "smartmoneyconcepts",
+        "version": "0.0.27",
+        "repo": "https://github.com/joshyattridge/smart-money-concepts",
+        "license": "MIT",
+        "swing_length": 3,
+        "range_percent": 0.01,
+        "causal": false
+      },
+      "swings": {
+        "axiom": 473,
+        "library": 572,
+        "library_phantom_endpoints": 2,
+        "matched": 469,
+        "precision": 0.8199,
+        "recall": 0.9915,
+        "price_max_abs_diff": 0.0,
+        "library_unmatched": 103,
+        "library_unmatched_examples": [
+          {
+            "index": 7,
+            "kind": "high",
+            "price": 2441.17,
+            "genuine": true
+          },
+          {
+            "index": 21,
+            "kind": "high",
+            "price": 2457.6,
+            "genuine": true
+          },
+          {
+            "index": 23,
+            "kind": "low",
+            "price": 2447.65,
+            "genuine": true
+          },
+          {
+            "index": 167,
+            "kind": "low",
+            "price": 2448.59,
+            "genuine": true
+          },
+          {
+            "index": 170,
+            "kind": "high",
+            "price": 2455.5,
+            "genuine": true
+          }
+        ]
+      },
+      "structure": {
+        "axiom": 199,
+        "library": 203,
+        "matched": 174,
+        "same_bar": 164,
+        "kind_agree": 115,
+        "tolerance_bars": 3,
+        "precision": 0.8571,
+        "recall": 0.8744,
+        "level_diff_median_atr": 2.54008249050416e-06,
+        "level_diff_max_atr": 2.3785018222447523,
+        "library_lookahead_events": 192
+      },
+      "fvg": {
+        "axiom": 543,
+        "library": 542,
+        "matched": 542,
+        "precision": 1.0,
+        "recall": 0.9982,
+        "library_only": 0,
+        "axiom_only_without_body_filter": 1,
+        "axiom_only_other": 0,
+        "mitigation_compared": 542,
+        "mitigation_agreement": 1.0,
+        "top_max_abs_diff": 0.0,
+        "bottom_max_abs_diff": 0.0
+      },
+      "order_blocks": {
+        "axiom": 199,
+        "library": 34,
+        "matched": 20,
+        "precision": 0.5882,
+        "recall": 0.1005,
+        "mean_iou": 0.798924842506511,
+        "median_strength_pct": 24.942306518554688
+      },
+      "liquidity": {
+        "axiom": 535,
+        "library": 143,
+        "matched": 143,
+        "precision": 1.0,
+        "recall": 0.2673,
+        "pip_range": 15.642399999999999,
+        "mean_abs_level_diff": 1.3572758686625914,
+        "axiom_sweeps": 461,
+        "library_sweeps": 126,
+        "sweep_coincidence": 77
+      },
+      "series": "eth_1h",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h"
+    }
+  ],
+  "parity": [
+    {
+      "bars": 3000,
+      "swings": {
+        "detector_final": 540,
+        "library_genuine": 539,
+        "exact": false
+      },
+      "fvg": {
+        "detector": 562,
+        "library": 562,
+        "geometry_exact": 562,
+        "mitigation_agreement": 562,
+        "mitigation_rate": 1.0
+      },
+      "structure": {
+        "detector": 183,
+        "library": 196,
+        "library_lookahead_events": 186,
+        "library_non_lookahead_missing": 0,
+        "kinds": {
+          "BOS": 120,
+          "CHoCH": 63
+        }
+      },
+      "order_blocks": {
+        "detector_all": 206,
+        "detector_live": 33,
+        "library_live": 31,
+        "library_live_matched": 30,
+        "detector_only_live": 3
+      },
+      "liquidity": {
+        "detector_equal_level_pools": 99,
+        "library_groups": 133,
+        "detector_all_pools": 566,
+        "detector_swept_pools": 521
+      },
+      "signals": {
+        "total": 865,
+        "by_strategy": {
+          "cm_ifvg": 748,
+          "cm_smc": 3,
+          "cm_pb": 114
+        }
+      },
+      "series": "btc_15m"
+    },
+    {
+      "bars": 3000,
+      "swings": {
+        "detector_final": 539,
+        "library_genuine": 539,
+        "exact": true
+      },
+      "fvg": {
+        "detector": 570,
+        "library": 570,
+        "geometry_exact": 570,
+        "mitigation_agreement": 570,
+        "mitigation_rate": 1.0
+      },
+      "structure": {
+        "detector": 179,
+        "library": 201,
+        "library_lookahead_events": 190,
+        "library_non_lookahead_missing": 0,
+        "kinds": {
+          "BOS": 119,
+          "CHoCH": 60
+        }
+      },
+      "order_blocks": {
+        "detector_all": 210,
+        "detector_live": 43,
+        "library_live": 39,
+        "library_live_matched": 35,
+        "detector_only_live": 8
+      },
+      "liquidity": {
+        "detector_equal_level_pools": 97,
+        "library_groups": 131,
+        "detector_all_pools": 581,
+        "detector_swept_pools": 529
+      },
+      "signals": {
+        "total": 765,
+        "by_strategy": {
+          "cm_ifvg": 634,
+          "cm_smc": 3,
+          "cm_pb": 128
+        }
+      },
+      "series": "btc_1h"
+    },
+    {
+      "bars": 3000,
+      "swings": {
+        "detector_final": 558,
+        "library_genuine": 557,
+        "exact": false
+      },
+      "fvg": {
+        "detector": 575,
+        "library": 575,
+        "geometry_exact": 575,
+        "mitigation_agreement": 575,
+        "mitigation_rate": 1.0
+      },
+      "structure": {
+        "detector": 192,
+        "library": 199,
+        "library_lookahead_events": 181,
+        "library_non_lookahead_missing": 0,
+        "kinds": {
+          "BOS": 137,
+          "CHoCH": 55
+        }
+      },
+      "order_blocks": {
+        "detector_all": 197,
+        "detector_live": 28,
+        "library_live": 25,
+        "library_live_matched": 23,
+        "detector_only_live": 5
+      },
+      "liquidity": {
+        "detector_equal_level_pools": 105,
+        "library_groups": 140,
+        "detector_all_pools": 576,
+        "detector_swept_pools": 534
+      },
+      "signals": {
+        "total": 875,
+        "by_strategy": {
+          "cm_ifvg": 759,
+          "cm_smc": 0,
+          "cm_pb": 116
+        }
+      },
+      "series": "eth_15m"
+    },
+    {
+      "bars": 3000,
+      "swings": {
+        "detector_final": 572,
+        "library_genuine": 572,
+        "exact": true
+      },
+      "fvg": {
+        "detector": 542,
+        "library": 542,
+        "geometry_exact": 542,
+        "mitigation_agreement": 542,
+        "mitigation_rate": 1.0
+      },
+      "structure": {
+        "detector": 185,
+        "library": 203,
+        "library_lookahead_events": 192,
+        "library_non_lookahead_missing": 0,
+        "kinds": {
+          "BOS": 119,
+          "CHoCH": 66
+        }
+      },
+      "order_blocks": {
+        "detector_all": 208,
+        "detector_live": 36,
+        "library_live": 34,
+        "library_live_matched": 33,
+        "detector_only_live": 3
+      },
+      "liquidity": {
+        "detector_equal_level_pools": 104,
+        "library_groups": 143,
+        "detector_all_pools": 580,
+        "detector_swept_pools": 513
+      },
+      "signals": {
+        "total": 789,
+        "by_strategy": {
+          "cm_ifvg": 650,
+          "cm_smc": 3,
+          "cm_pb": 136
+        }
+      },
+      "series": "eth_1h"
+    }
+  ],
+  "extras": [
+    {
+      "bars": 3000,
+      "retracement": {
+        "compared": 2698,
+        "median_abs_diff_pct": 0.681414375167769,
+        "within_5pct_points": 1450,
+        "within_5pct_rate": 0.5374,
+        "within_1pct_points": 1358,
+        "within_1pct_rate": 0.5033,
+        "ote_library": 406,
+        "ote_detector": 326,
+        "ote_overlap": 209,
+        "ote_jaccard": 0.3996
+      },
+      "previous_high_low": {
+        "library_rows": 2968,
+        "detector_rows": 2969,
+        "high_same_rate": 1.0,
+        "low_same_rate": 1.0,
+        "compared_high": 2843,
+        "compared_low": 2843,
+        "excluded_boundary_bars": 157,
+        "library_boundary_rows": 125
+      },
+      "series": "btc_15m"
+    },
+    {
+      "bars": 3000,
+      "retracement": {
+        "compared": 2716,
+        "median_abs_diff_pct": 1.366477926881501,
+        "within_5pct_points": 1433,
+        "within_5pct_rate": 0.5276,
+        "within_1pct_points": 1348,
+        "within_1pct_rate": 0.4963,
+        "ote_library": 396,
+        "ote_detector": 352,
+        "ote_overlap": 211,
+        "ote_jaccard": 0.3929
+      },
+      "previous_high_low": {
+        "library_rows": 2997,
+        "detector_rows": 2998,
+        "high_same_rate": 1.0,
+        "low_same_rate": 1.0,
+        "compared_high": 2850,
+        "compared_low": 2850,
+        "excluded_boundary_bars": 150,
+        "library_boundary_rows": 147
+      },
+      "series": "btc_1h"
+    },
+    {
+      "bars": 3000,
+      "retracement": {
+        "compared": 2689,
+        "median_abs_diff_pct": 0.13633969716928362,
+        "within_5pct_points": 1443,
+        "within_5pct_rate": 0.5366,
+        "within_1pct_points": 1358,
+        "within_1pct_rate": 0.505,
+        "ote_library": 439,
+        "ote_detector": 379,
+        "ote_overlap": 234,
+        "ote_jaccard": 0.4007
+      },
+      "previous_high_low": {
+        "library_rows": 2968,
+        "detector_rows": 2969,
+        "high_same_rate": 1.0,
+        "low_same_rate": 1.0,
+        "compared_high": 2843,
+        "compared_low": 2843,
+        "excluded_boundary_bars": 157,
+        "library_boundary_rows": 125
+      },
+      "series": "eth_15m"
+    },
+    {
+      "bars": 3000,
+      "retracement": {
+        "compared": 2703,
+        "median_abs_diff_pct": 2.2413741034347296,
+        "within_5pct_points": 1393,
+        "within_5pct_rate": 0.5154,
+        "within_1pct_points": 1323,
+        "within_1pct_rate": 0.4895,
+        "ote_library": 426,
+        "ote_detector": 351,
+        "ote_overlap": 204,
+        "ote_jaccard": 0.356
+      },
+      "previous_high_low": {
+        "library_rows": 2997,
+        "detector_rows": 2998,
+        "high_same_rate": 1.0,
+        "low_same_rate": 1.0,
+        "compared_high": 2850,
+        "compared_low": 2850,
+        "excluded_boundary_bars": 150,
+        "library_boundary_rows": 147
+      },
+      "series": "eth_1h"
+    }
+  ],
+  "backtests": [
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 749,
+      "trades": 60,
+      "win_rate_pct": 23.3333,
+      "total_return_pct": -6.4965,
+      "sharpe": -2.0098,
+      "max_drawdown_pct": 15.2169,
+      "avg_r": -0.1028,
+      "profit_factor": 0.8277,
+      "null_mean": -0.171156,
+      "null_std": 0.194296,
+      "z_score": 0.351814,
+      "p_value": 0.362489,
+      "percentile": 56.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 28,
+      "oos_avg_r": -0.4245,
+      "oos_return_pct": -11.4635,
+      "oos_sharpe": -10.4654,
+      "oos_p_value": 0.695207,
+      "oos_percentile": 25.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.0617906844946858,
+      "long_share": 0.5020026702269693,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 60,
+          "sum_r": -6.170999999999999,
+          "wins": 14,
+          "avg_r": -0.10284999999999998
+        }
+      },
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 37.7
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 634,
+      "trades": 42,
+      "win_rate_pct": 21.4286,
+      "total_return_pct": -15.5869,
+      "sharpe": -3.0033,
+      "max_drawdown_pct": 15.5869,
+      "avg_r": -0.3934,
+      "profit_factor": 0.5233,
+      "null_mean": -0.314599,
+      "null_std": 0.2011,
+      "z_score": -0.391852,
+      "p_value": 0.652416,
+      "percentile": 28.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 97,
+      "oos_avg_r": 0.0062,
+      "oos_return_pct": 0.702,
+      "oos_sharpe": 0.3738,
+      "oos_p_value": 0.218948,
+      "oos_percentile": 75.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": true,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.9773899335779911,
+      "long_share": 0.4810725552050473,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 42,
+          "sum_r": -16.517999999999997,
+          "wins": 9,
+          "avg_r": -0.39328571428571424
+        }
+      },
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "2 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 37.1
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 759,
+      "trades": 21,
+      "win_rate_pct": 14.2857,
+      "total_return_pct": -14.6752,
+      "sharpe": -8.6482,
+      "max_drawdown_pct": 15.3638,
+      "avg_r": -0.745,
+      "profit_factor": 0.3023,
+      "null_mean": -0.16076,
+      "null_std": 0.180738,
+      "z_score": -3.232519,
+      "p_value": 0.999386,
+      "percentile": 1.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 41,
+      "oos_avg_r": -0.2843,
+      "oos_return_pct": -11.319,
+      "oos_sharpe": -8.4105,
+      "oos_p_value": 0.673679,
+      "oos_percentile": 27.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.1657765761889702,
+      "long_share": 0.4927536231884058,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 21,
+          "sum_r": -15.643,
+          "wins": 3,
+          "avg_r": -0.744904761904762
+        }
+      },
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "1 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 37.7
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 650,
+      "trades": 30,
+      "win_rate_pct": 13.3333,
+      "total_return_pct": -14.6424,
+      "sharpe": -3.9096,
+      "max_drawdown_pct": 15.8834,
+      "avg_r": -0.5199,
+      "profit_factor": 0.3671,
+      "null_mean": -0.266241,
+      "null_std": 0.203332,
+      "z_score": -1.24751,
+      "p_value": 0.893895,
+      "percentile": 13.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 80,
+      "oos_avg_r": -0.1996,
+      "oos_return_pct": -14.7875,
+      "oos_sharpe": -4.0502,
+      "oos_p_value": 0.654922,
+      "oos_percentile": 30.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.0342485010903646,
+      "long_share": 0.48307692307692307,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 30,
+          "sum_r": -15.595999999999998,
+          "wins": 4,
+          "avg_r": -0.5198666666666666
+        }
+      },
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 37.2
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_smc",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 3,
+      "trades": 3,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -2.9149,
+      "sharpe": -5.1974,
+      "max_drawdown_pct": 3.3197,
+      "avg_r": -0.9812,
+      "profit_factor": 0.0,
+      "null_mean": -0.063197,
+      "null_std": 0.033086,
+      "z_score": -27.745928,
+      "p_value": 1.0,
+      "percentile": 0.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 1,
+      "oos_avg_r": -0.926,
+      "oos_return_pct": -0.926,
+      "oos_sharpe": -5.0637,
+      "oos_p_value": 1.0,
+      "oos_percentile": 0.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.7022045725828727,
+      "long_share": 0.0,
+      "per_strategy_trades": {
+        "cm_smc": {
+          "trades": 3,
+          "sum_r": -2.943,
+          "wins": 0,
+          "avg_r": -0.981
+        }
+      },
+      "enabled": [
+        "cm_smc"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 36.9
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_smc",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 3,
+      "trades": 3,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -1.6367,
+      "sharpe": -1.63,
+      "max_drawdown_pct": 1.758,
+      "avg_r": -0.548,
+      "profit_factor": 0.0,
+      "null_mean": -0.188467,
+      "null_std": 0.111384,
+      "z_score": -3.227879,
+      "p_value": 0.999376,
+      "percentile": 0.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 1,
+      "oos_avg_r": -0.092,
+      "oos_return_pct": -0.0916,
+      "oos_sharpe": -0.1738,
+      "oos_p_value": 0.000794,
+      "oos_percentile": 100.0,
+      "oos_null_passed": true,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 2.3167964693614476,
+      "long_share": 0.6666666666666666,
+      "per_strategy_trades": {
+        "cm_smc": {
+          "trades": 3,
+          "sum_r": -1.6440000000000001,
+          "wins": 0,
+          "avg_r": -0.548
+        }
+      },
+      "enabled": [
+        "cm_smc"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 36.8
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_smc",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 0,
+      "trades": 0,
+      "win_rate_pct": 0.0,
+      "total_return_pct": 0.0,
+      "sharpe": 0.0,
+      "max_drawdown_pct": 0.0,
+      "avg_r": 0.0,
+      "profit_factor": 0.0,
+      "null_mean": -0.208209,
+      "null_std": 0.217947,
+      "z_score": 0.95532,
+      "p_value": 0.169708,
+      "percentile": 88.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.110307,
+      "oos_percentile": 91.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {},
+      "enabled": [
+        "cm_smc"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "该参数下没有产生任何成交，可降低 min_confidence 或 min_rr 后重试。"
+      ],
+      "trials": 200,
+      "elapsed_s": 34.9
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_smc",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 3,
+      "trades": 3,
+      "win_rate_pct": 33.3333,
+      "total_return_pct": 1.8359,
+      "sharpe": 1.8139,
+      "max_drawdown_pct": 1.1086,
+      "avg_r": 0.6164,
+      "profit_factor": 4.164,
+      "null_mean": -0.129862,
+      "null_std": 0.029632,
+      "z_score": 25.184394,
+      "p_value": 0.0,
+      "percentile": 100.0,
+      "null_passed": true,
+      "full_passed": false,
+      "oos_trades": 1,
+      "oos_avg_r": -0.068,
+      "oos_return_pct": -0.0679,
+      "oos_sharpe": -0.2158,
+      "oos_p_value": 0.022523,
+      "oos_percentile": 94.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.9252574248370105,
+      "long_share": 1.0,
+      "per_strategy_trades": {
+        "cm_smc": {
+          "trades": 3,
+          "sum_r": 1.8489999999999998,
+          "wins": 1,
+          "avg_r": 0.6163333333333333
+        }
+      },
+      "enabled": [
+        "cm_smc"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 38.1
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 146,
+      "trades": 81,
+      "win_rate_pct": 25.9259,
+      "total_return_pct": -6.7041,
+      "sharpe": -2.1006,
+      "max_drawdown_pct": 11.9882,
+      "avg_r": -0.0766,
+      "profit_factor": 0.8592,
+      "null_mean": -0.114094,
+      "null_std": 0.163135,
+      "z_score": 0.229831,
+      "p_value": 0.409112,
+      "percentile": 51.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 27,
+      "oos_avg_r": -0.1521,
+      "oos_return_pct": -4.5472,
+      "oos_sharpe": -4.3742,
+      "oos_p_value": 0.498173,
+      "oos_percentile": 48.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.8320741195304575,
+      "long_share": 0.4452054794520548,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 81,
+          "sum_r": -6.202,
+          "wins": 21,
+          "avg_r": -0.0765679012345679
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 40.1
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 155,
+      "trades": 90,
+      "win_rate_pct": 27.7778,
+      "total_return_pct": -8.2487,
+      "sharpe": -1.1928,
+      "max_drawdown_pct": 14.1078,
+      "avg_r": -0.0865,
+      "profit_factor": 0.8493,
+      "null_mean": -0.157414,
+      "null_std": 0.159665,
+      "z_score": 0.444142,
+      "p_value": 0.32847,
+      "percentile": 70.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 27,
+      "oos_avg_r": -0.0983,
+      "oos_return_pct": -2.8448,
+      "oos_sharpe": -1.4332,
+      "oos_p_value": 0.881348,
+      "oos_percentile": 10.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.7578661673710299,
+      "long_share": 0.4129032258064516,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 90,
+          "sum_r": -7.782000000000003,
+          "wins": 25,
+          "avg_r": -0.08646666666666669
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 39.2
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 147,
+      "trades": 82,
+      "win_rate_pct": 28.0488,
+      "total_return_pct": -2.3631,
+      "sharpe": -0.5434,
+      "max_drawdown_pct": 12.6006,
+      "avg_r": -0.0203,
+      "profit_factor": 0.9473,
+      "null_mean": -0.118003,
+      "null_std": 0.159102,
+      "z_score": 0.614094,
+      "p_value": 0.269577,
+      "percentile": 70.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 22,
+      "oos_avg_r": 0.0856,
+      "oos_return_pct": 1.675,
+      "oos_sharpe": 1.9837,
+      "oos_p_value": 0.19882,
+      "oos_percentile": 80.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": true,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.94187214373584,
+      "long_share": 0.46938775510204084,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 82,
+          "sum_r": -1.663000000000002,
+          "wins": 23,
+          "avg_r": -0.020280487804878074
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 39.8
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 164,
+      "trades": 93,
+      "win_rate_pct": 27.957,
+      "total_return_pct": -3.0273,
+      "sharpe": -0.3215,
+      "max_drawdown_pct": 14.7779,
+      "avg_r": -0.0236,
+      "profit_factor": 0.9445,
+      "null_mean": -0.120496,
+      "null_std": 0.156971,
+      "z_score": 0.61729,
+      "p_value": 0.268522,
+      "percentile": 74.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 28,
+      "oos_avg_r": -0.1214,
+      "oos_return_pct": -3.5998,
+      "oos_sharpe": -1.7535,
+      "oos_p_value": 0.691556,
+      "oos_percentile": 29.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.8281947061986887,
+      "long_share": 0.4817073170731707,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 93,
+          "sum_r": -2.1969999999999974,
+          "wins": 26,
+          "avg_r": -0.023623655913978466
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 39.6
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_all",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 865,
+      "trades": 55,
+      "win_rate_pct": 23.6364,
+      "total_return_pct": -7.5178,
+      "sharpe": -2.5833,
+      "max_drawdown_pct": 15.149,
+      "avg_r": -0.1332,
+      "profit_factor": 0.7794,
+      "null_mean": -0.155926,
+      "null_std": 0.185224,
+      "z_score": 0.122697,
+      "p_value": 0.451173,
+      "percentile": 39.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 30,
+      "oos_avg_r": -0.5282,
+      "oos_return_pct": -15.1697,
+      "oos_sharpe": -14.9468,
+      "oos_p_value": 0.935865,
+      "oos_percentile": 10.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.1608535159773075,
+      "long_share": 0.49942196531791905,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 44,
+          "sum_r": -3.531999999999999,
+          "wins": 11,
+          "avg_r": -0.08027272727272726
+        },
+        "cm_pb": {
+          "trades": 11,
+          "sum_r": -3.7920000000000007,
+          "wins": 2,
+          "avg_r": -0.34472727272727277
+        }
+      },
+      "enabled": [
+        "cm_ifvg",
+        "cm_smc",
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 37.5
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_all",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 765,
+      "trades": 38,
+      "win_rate_pct": 23.6842,
+      "total_return_pct": -8.9813,
+      "sharpe": -1.8125,
+      "max_drawdown_pct": 15.1009,
+      "avg_r": -0.2376,
+      "profit_factor": 0.6838,
+      "null_mean": -0.255721,
+      "null_std": 0.154045,
+      "z_score": 0.117634,
+      "p_value": 0.453179,
+      "percentile": 49.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 92,
+      "oos_avg_r": -0.0259,
+      "oos_return_pct": -2.2398,
+      "oos_sharpe": -0.3367,
+      "oos_p_value": 0.429373,
+      "oos_percentile": 52.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.1158188538565563,
+      "long_share": 0.469281045751634,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 26,
+          "sum_r": -8.665,
+          "wins": 6,
+          "avg_r": -0.33326923076923076
+        },
+        "cm_pb": {
+          "trades": 12,
+          "sum_r": -0.363,
+          "wins": 3,
+          "avg_r": -0.03025
+        }
+      },
+      "enabled": [
+        "cm_ifvg",
+        "cm_smc",
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "1 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 37.4
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_all",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 875,
+      "trades": 27,
+      "win_rate_pct": 14.8148,
+      "total_return_pct": -15.1976,
+      "sharpe": -7.6927,
+      "max_drawdown_pct": 15.882,
+      "avg_r": -0.6019,
+      "profit_factor": 0.3164,
+      "null_mean": -0.142756,
+      "null_std": 0.15877,
+      "z_score": -2.891887,
+      "p_value": 0.998085,
+      "percentile": 2.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 41,
+      "oos_avg_r": -0.2007,
+      "oos_return_pct": -8.2723,
+      "oos_sharpe": -5.9111,
+      "oos_p_value": 0.440284,
+      "oos_percentile": 51.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.2698125720357483,
+      "long_share": 0.488,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 21,
+          "sum_r": -14.407000000000002,
+          "wins": 3,
+          "avg_r": -0.6860476190476191
+        },
+        "cm_pb": {
+          "trades": 6,
+          "sum_r": -1.842,
+          "wins": 1,
+          "avg_r": -0.307
+        }
+      },
+      "enabled": [
+        "cm_ifvg",
+        "cm_smc",
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "2 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 38.2
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_all",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 789,
+      "trades": 25,
+      "win_rate_pct": 16.0,
+      "total_return_pct": -11.5701,
+      "sharpe": -3.2338,
+      "max_drawdown_pct": 15.224,
+      "avg_r": -0.4846,
+      "profit_factor": 0.3886,
+      "null_mean": -0.226734,
+      "null_std": 0.19246,
+      "z_score": -1.339837,
+      "p_value": 0.909851,
+      "percentile": 11.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 48,
+      "oos_avg_r": -0.3516,
+      "oos_return_pct": -15.2627,
+      "oos_sharpe": -5.9262,
+      "oos_p_value": 0.928356,
+      "oos_percentile": 7.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.1829437964638307,
+      "long_share": 0.4828897338403042,
+      "per_strategy_trades": {
+        "cm_ifvg": {
+          "trades": 18,
+          "sum_r": -11.278999999999998,
+          "wins": 2,
+          "avg_r": -0.626611111111111
+        },
+        "cm_pb": {
+          "trades": 7,
+          "sum_r": -0.8329999999999997,
+          "wins": 2,
+          "avg_r": -0.11899999999999997
+        }
+      },
+      "enabled": [
+        "cm_ifvg",
+        "cm_smc",
+        "cm_pb"
+      ],
+      "min_confidence": 0.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 38.1
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg_def",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 749,
+      "trades": 0,
+      "win_rate_pct": 0.0,
+      "total_return_pct": 0.0,
+      "sharpe": 0.0,
+      "max_drawdown_pct": 0.0,
+      "avg_r": 0.0,
+      "profit_factor": 0.0,
+      "null_mean": -0.171156,
+      "null_std": 0.194296,
+      "z_score": 0.880905,
+      "p_value": 0.189185,
+      "percentile": 86.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.027936,
+      "oos_percentile": 99.0,
+      "oos_null_passed": true,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.0617906844946858,
+      "long_share": 0.5020026702269693,
+      "per_strategy_trades": {},
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "该参数下没有产生任何成交，可降低 min_confidence 或 min_rr 后重试。"
+      ],
+      "trials": 200,
+      "elapsed_s": 36.0
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg_def",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 634,
+      "trades": 0,
+      "win_rate_pct": 0.0,
+      "total_return_pct": 0.0,
+      "sharpe": 0.0,
+      "max_drawdown_pct": 0.0,
+      "avg_r": 0.0,
+      "profit_factor": 0.0,
+      "null_mean": -0.314599,
+      "null_std": 0.2011,
+      "z_score": 1.564386,
+      "p_value": 0.058863,
+      "percentile": 99.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.227751,
+      "oos_percentile": 75.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.9773899335779911,
+      "long_share": 0.4810725552050473,
+      "per_strategy_trades": {},
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "该参数下没有产生任何成交，可降低 min_confidence 或 min_rr 后重试。"
+      ],
+      "trials": 200,
+      "elapsed_s": 36.0
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg_def",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 759,
+      "trades": 0,
+      "win_rate_pct": 0.0,
+      "total_return_pct": 0.0,
+      "sharpe": 0.0,
+      "max_drawdown_pct": 0.0,
+      "avg_r": 0.0,
+      "profit_factor": 0.0,
+      "null_mean": -0.16076,
+      "null_std": 0.180738,
+      "z_score": 0.889466,
+      "p_value": 0.186876,
+      "percentile": 83.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.114091,
+      "oos_percentile": 91.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.1657765761889702,
+      "long_share": 0.4927536231884058,
+      "per_strategy_trades": {},
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "该参数下没有产生任何成交，可降低 min_confidence 或 min_rr 后重试。"
+      ],
+      "trials": 200,
+      "elapsed_s": 36.8
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_ifvg_def",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 650,
+      "trades": 0,
+      "win_rate_pct": 0.0,
+      "total_return_pct": 0.0,
+      "sharpe": 0.0,
+      "max_drawdown_pct": 0.0,
+      "avg_r": 0.0,
+      "profit_factor": 0.0,
+      "null_mean": -0.266241,
+      "null_std": 0.203332,
+      "z_score": 1.309389,
+      "p_value": 0.095201,
+      "percentile": 94.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.236772,
+      "oos_percentile": 75.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.0342485010903646,
+      "long_share": 0.48307692307692307,
+      "per_strategy_trades": {},
+      "enabled": [
+        "cm_ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "该参数下没有产生任何成交，可降低 min_confidence 或 min_rr 后重试。"
+      ],
+      "trials": 200,
+      "elapsed_s": 35.9
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb_def",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 146,
+      "trades": 1,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -1.1715,
+      "sharpe": -4.2553,
+      "max_drawdown_pct": 1.1715,
+      "avg_r": -1.1715,
+      "profit_factor": 0.0,
+      "null_mean": -0.114094,
+      "null_std": 0.163135,
+      "z_score": -6.481786,
+      "p_value": 1.0,
+      "percentile": 0.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.182895,
+      "oos_percentile": 81.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.8320741195304575,
+      "long_share": 0.4452054794520548,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 1,
+          "sum_r": -1.171,
+          "wins": 0,
+          "avg_r": -1.171
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 40.0
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb_def",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 155,
+      "trades": 2,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -2.2039,
+      "sharpe": -2.5268,
+      "max_drawdown_pct": 2.2039,
+      "avg_r": -1.1081,
+      "profit_factor": 0.0,
+      "null_mean": -0.157414,
+      "null_std": 0.159665,
+      "z_score": -5.954247,
+      "p_value": 1.0,
+      "percentile": 0.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.659084,
+      "oos_percentile": 35.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.7578661673710299,
+      "long_share": 0.4129032258064516,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 2,
+          "sum_r": -2.216,
+          "wins": 0,
+          "avg_r": -1.108
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 39.3
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb_def",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 147,
+      "trades": 2,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -2.2787,
+      "sharpe": -4.871,
+      "max_drawdown_pct": 2.5741,
+      "avg_r": -1.1459,
+      "profit_factor": 0.0,
+      "null_mean": -0.118003,
+      "null_std": 0.159102,
+      "z_score": -6.460614,
+      "p_value": 1.0,
+      "percentile": 0.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 1,
+      "oos_avg_r": -1.107,
+      "oos_return_pct": -1.1071,
+      "oos_sharpe": -6.2431,
+      "oos_p_value": 1.0,
+      "oos_percentile": 0.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.94187214373584,
+      "long_share": 0.46938775510204084,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 2,
+          "sum_r": -2.292,
+          "wins": 0,
+          "avg_r": -1.146
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 38.9
+    },
+    {
+      "kind": "candidate",
+      "config": "cm_pb_def",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 164,
+      "trades": 1,
+      "win_rate_pct": 0.0,
+      "total_return_pct": -0.9024,
+      "sharpe": -1.526,
+      "max_drawdown_pct": 1.2303,
+      "avg_r": -0.9024,
+      "profit_factor": 0.0,
+      "null_mean": -0.120496,
+      "null_std": 0.156971,
+      "z_score": -4.981202,
+      "p_value": 1.0,
+      "percentile": 0.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 0,
+      "oos_avg_r": 0.0,
+      "oos_return_pct": 0.0,
+      "oos_sharpe": 0.0,
+      "oos_p_value": 0.343939,
+      "oos_percentile": 61.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 1.8281947061986887,
+      "long_share": 0.4817073170731707,
+      "per_strategy_trades": {
+        "cm_pb": {
+          "trades": 1,
+          "sum_r": -0.902,
+          "wins": 0,
+          "avg_r": -0.902
+        }
+      },
+      "enabled": [
+        "cm_pb"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 39.7
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_ifvg",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 210,
+      "trades": 47,
+      "win_rate_pct": 21.2766,
+      "total_return_pct": -15.8739,
+      "sharpe": -6.5906,
+      "max_drawdown_pct": 15.8739,
+      "avg_r": -0.3589,
+      "profit_factor": 0.5117,
+      "null_mean": -0.163106,
+      "null_std": 0.194204,
+      "z_score": -1.008183,
+      "p_value": 0.843317,
+      "percentile": 18.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 16,
+      "oos_avg_r": -0.8186,
+      "oos_return_pct": -12.3873,
+      "oos_sharpe": -16.6258,
+      "oos_p_value": 0.998277,
+      "oos_percentile": 2.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ifvg": {
+          "trades": 47,
+          "sum_r": -16.872000000000003,
+          "wins": 10,
+          "avg_r": -0.3589787234042554
+        }
+      },
+      "enabled": [
+        "ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "1 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 44.3
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_ifvg",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 183,
+      "trades": 67,
+      "win_rate_pct": 26.8657,
+      "total_return_pct": -9.6385,
+      "sharpe": -1.3641,
+      "max_drawdown_pct": 15.2311,
+      "avg_r": -0.1416,
+      "profit_factor": 0.7851,
+      "null_mean": -0.300978,
+      "null_std": 0.199275,
+      "z_score": 0.79979,
+      "p_value": 0.211916,
+      "percentile": 78.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 49,
+      "oos_avg_r": -0.1657,
+      "oos_return_pct": -8.1785,
+      "oos_sharpe": -2.7112,
+      "oos_p_value": 0.578079,
+      "oos_percentile": 35.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ifvg": {
+          "trades": 67,
+          "sum_r": -9.488000000000001,
+          "wins": 18,
+          "avg_r": -0.1416119402985075
+        }
+      },
+      "enabled": [
+        "ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "3 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 45.0
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_ifvg",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 234,
+      "trades": 44,
+      "win_rate_pct": 27.2727,
+      "total_return_pct": -6.4308,
+      "sharpe": -2.31,
+      "max_drawdown_pct": 15.4455,
+      "avg_r": -0.1408,
+      "profit_factor": 0.789,
+      "null_mean": -0.161506,
+      "null_std": 0.19422,
+      "z_score": 0.106613,
+      "p_value": 0.457548,
+      "percentile": 43.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 39,
+      "oos_avg_r": -0.3049,
+      "oos_return_pct": -11.5387,
+      "oos_sharpe": -9.6241,
+      "oos_p_value": 0.711744,
+      "oos_percentile": 27.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ifvg": {
+          "trades": 44,
+          "sum_r": -6.192000000000002,
+          "wins": 12,
+          "avg_r": -0.14072727272727278
+        }
+      },
+      "enabled": [
+        "ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 46.2
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_ifvg",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 215,
+      "trades": 79,
+      "win_rate_pct": 25.3165,
+      "total_return_pct": -12.3331,
+      "sharpe": -1.7519,
+      "max_drawdown_pct": 15.043,
+      "avg_r": -0.1567,
+      "profit_factor": 0.7658,
+      "null_mean": -0.219058,
+      "null_std": 0.170901,
+      "z_score": 0.364876,
+      "p_value": 0.357602,
+      "percentile": 58.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 54,
+      "oos_avg_r": -0.2349,
+      "oos_return_pct": -13.2182,
+      "oos_sharpe": -4.3353,
+      "oos_p_value": 0.666162,
+      "oos_percentile": 33.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ifvg": {
+          "trades": 79,
+          "sum_r": -12.373000000000006,
+          "wins": 20,
+          "avg_r": -0.15662025316455705
+        }
+      },
+      "enabled": [
+        "ifvg"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 44.6
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_all",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "15m",
+      "series": "btc_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 352,
+      "trades": 119,
+      "win_rate_pct": 28.5714,
+      "total_return_pct": -9.4449,
+      "sharpe": -2.1041,
+      "max_drawdown_pct": 15.0477,
+      "avg_r": -0.0742,
+      "profit_factor": 0.8698,
+      "null_mean": -0.14961,
+      "null_std": 0.167842,
+      "z_score": 0.449288,
+      "p_value": 0.326612,
+      "percentile": 59.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 37,
+      "oos_avg_r": -0.2506,
+      "oos_return_pct": -9.0745,
+      "oos_sharpe": -7.7075,
+      "oos_p_value": 0.691786,
+      "oos_percentile": 27.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "pb": {
+          "trades": 12,
+          "sum_r": 2.686,
+          "wins": 4,
+          "avg_r": 0.22383333333333333
+        },
+        "ote": {
+          "trades": 26,
+          "sum_r": 6.360000000000001,
+          "wins": 10,
+          "avg_r": 0.24461538461538465
+        },
+        "ifvg": {
+          "trades": 61,
+          "sum_r": -24.515000000000004,
+          "wins": 12,
+          "avg_r": -0.40188524590163943
+        },
+        "smc": {
+          "trades": 20,
+          "sum_r": 6.636999999999997,
+          "wins": 8,
+          "avg_r": 0.33184999999999987
+        }
+      },
+      "enabled": [
+        "pb",
+        "ifvg",
+        "smc",
+        "ote"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 49.0
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_all",
+      "symbol": "BTC/USDT:USDT",
+      "timeframe": "1h",
+      "series": "btc_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 344,
+      "trades": 67,
+      "win_rate_pct": 31.3433,
+      "total_return_pct": -8.9411,
+      "sharpe": -1.5782,
+      "max_drawdown_pct": 15.4156,
+      "avg_r": -0.1327,
+      "profit_factor": 0.7592,
+      "null_mean": -0.16812,
+      "null_std": 0.170793,
+      "z_score": 0.207382,
+      "p_value": 0.417856,
+      "percentile": 55.0,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 42,
+      "oos_avg_r": 0.2087,
+      "oos_return_pct": 8.9865,
+      "oos_sharpe": 3.2863,
+      "oos_p_value": 0.079999,
+      "oos_percentile": 94.0,
+      "oos_null_passed": false,
+      "oos_quality_passed": true,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ote": {
+          "trades": 20,
+          "sum_r": -10.259,
+          "wins": 5,
+          "avg_r": -0.51295
+        },
+        "smc": {
+          "trades": 15,
+          "sum_r": 1.3580000000000003,
+          "wins": 6,
+          "avg_r": 0.09053333333333335
+        },
+        "ifvg": {
+          "trades": 24,
+          "sum_r": 1.237000000000002,
+          "wins": 7,
+          "avg_r": 0.051541666666666756
+        },
+        "pb": {
+          "trades": 8,
+          "sum_r": -1.2300000000000002,
+          "wins": 3,
+          "avg_r": -0.15375000000000003
+        }
+      },
+      "enabled": [
+        "pb",
+        "ifvg",
+        "smc",
+        "ote"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [],
+      "trials": 200,
+      "elapsed_s": 50.2
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_all",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "15m",
+      "series": "eth_15m",
+      "bars": 3000,
+      "start_ts": 1796055300000,
+      "end_ts": 1798754400000,
+      "signals": 368,
+      "trades": 108,
+      "win_rate_pct": 28.7037,
+      "total_return_pct": -13.1784,
+      "sharpe": -3.5922,
+      "max_drawdown_pct": 15.5798,
+      "avg_r": -0.1227,
+      "profit_factor": 0.7838,
+      "null_mean": -0.123044,
+      "null_std": 0.155206,
+      "z_score": 0.00222,
+      "p_value": 0.499114,
+      "percentile": 47.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 48,
+      "oos_avg_r": -0.0005,
+      "oos_return_pct": -0.4813,
+      "oos_sharpe": -0.0847,
+      "oos_p_value": 0.254458,
+      "oos_percentile": 75.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "ifvg": {
+          "trades": 59,
+          "sum_r": -19.033,
+          "wins": 12,
+          "avg_r": -0.3225932203389831
+        },
+        "smc": {
+          "trades": 19,
+          "sum_r": -3.3810000000000002,
+          "wins": 5,
+          "avg_r": -0.17794736842105263
+        },
+        "pb": {
+          "trades": 12,
+          "sum_r": 3.8600000000000003,
+          "wins": 6,
+          "avg_r": 0.3216666666666667
+        },
+        "ote": {
+          "trades": 18,
+          "sum_r": 5.302,
+          "wins": 8,
+          "avg_r": 0.2945555555555555
+        }
+      },
+      "enabled": [
+        "pb",
+        "ifvg",
+        "smc",
+        "ote"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "1 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 49.0
+    },
+    {
+      "kind": "reference",
+      "config": "builtin_all",
+      "symbol": "ETH/USDT:USDT",
+      "timeframe": "1h",
+      "series": "eth_1h",
+      "bars": 3000,
+      "start_ts": 1787954400000,
+      "end_ts": 1798750800000,
+      "signals": 390,
+      "trades": 79,
+      "win_rate_pct": 26.5823,
+      "total_return_pct": -9.0551,
+      "sharpe": -1.3499,
+      "max_drawdown_pct": 15.2029,
+      "avg_r": -0.111,
+      "profit_factor": 0.8184,
+      "null_mean": -0.142373,
+      "null_std": 0.184691,
+      "z_score": 0.16987,
+      "p_value": 0.432556,
+      "percentile": 50.5,
+      "null_passed": false,
+      "full_passed": false,
+      "oos_trades": 30,
+      "oos_avg_r": -0.4951,
+      "oos_return_pct": -13.9209,
+      "oos_sharpe": -7.8432,
+      "oos_p_value": 0.994943,
+      "oos_percentile": 1.5,
+      "oos_null_passed": false,
+      "oos_quality_passed": false,
+      "oos_passed": false,
+      "passed": false,
+      "widths_mean_atr": 0.0,
+      "long_share": 0.5,
+      "per_strategy_trades": {
+        "smc": {
+          "trades": 15,
+          "sum_r": 2.029,
+          "wins": 4,
+          "avg_r": 0.13526666666666667
+        },
+        "ifvg": {
+          "trades": 46,
+          "sum_r": -10.445,
+          "wins": 11,
+          "avg_r": -0.22706521739130436
+        },
+        "ote": {
+          "trades": 15,
+          "sum_r": 2.5509999999999997,
+          "wins": 6,
+          "avg_r": 0.17006666666666664
+        },
+        "pb": {
+          "trades": 3,
+          "sum_r": -2.898,
+          "wins": 0,
+          "avg_r": -0.9660000000000001
+        }
+      },
+      "enabled": [
+        "pb",
+        "ifvg",
+        "smc",
+        "ote"
+      ],
+      "min_confidence": 68.0,
+      "max_leverage": 100.0,
+      "warnings": [
+        "1 根 K 线同时触及止损与止盈，回测按保守原则判定为止损成交。"
+      ],
+      "trials": 200,
+      "elapsed_s": 50.5
+    }
+  ]
+}

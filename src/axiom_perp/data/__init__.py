@@ -27,6 +27,7 @@ from .okx import (
     perp_inst_id,
     spot_inst_id,
 )
+from .okx_provider import OkxFuturesProvider
 from .provider import (
     BinanceFuturesProvider,
     BybitFuturesProvider,
@@ -54,6 +55,7 @@ __all__ = [
     "MarketDataService",
     "OkxClient",
     "OkxError",
+    "OkxFuturesProvider",
     "ProviderError",
     "ResilientProvider",
     "SyntheticProvider",

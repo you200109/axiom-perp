@@ -6,6 +6,7 @@ import pytest
 
 from axiom_perp.config import Settings
 from axiom_perp.execution.ledger import ExecutionCosts, Ledger, PaperBroker
+from axiom_perp.execution.models import Position
 from axiom_perp.execution.live import (
     LiveBroker,
     LiveOrderRequest,
@@ -164,6 +165,62 @@ def test_position_liquidation_price_leverage_one():
     )
 
 
+def test_position_liquidation_price_cross_long_and_short():
+    # 全仓：账户权益 E = 10_000，N = |qty| * entry。
+    ledger = Ledger(10_000.0)
+    long_position = _open(ledger, side="long", quantity=1.0, entry=100.0, leverage=10.0)
+    short_position = _open(
+        ledger, side="short", quantity=1.0, entry=100.0, leverage=10.0, take_profit=80.0
+    )
+    # 多头 N = 100 < E = 10_000 → 价格上不可被强平（0.0），区别于逐仓。
+    assert long_position.liquidation_price(0.005, cross=True) == pytest.approx(0.0)
+    # 空头 p = (N + E) / (|qty| * (1 + mm))；E 取 Ledger 写入的权益快照。
+    expected_short = (100.0 + short_position.account_equity) / (1.0 * 1.005)
+    assert short_position.liquidation_price(0.005, cross=True) == pytest.approx(
+        expected_short
+    )
+
+
+def test_position_liquidation_price_cross_uses_leverage_for_large_notional():
+    # N = 200 > E：多头 p = (N - E) / (|qty| * (1 - mm))，E 取 Ledger 写入的权益快照。
+    ledger = Ledger(100.0)
+    position = _open(ledger, side="long", quantity=2.0, entry=100.0, leverage=10.0)
+    expected = (200.0 - position.account_equity) / (2.0 * 0.995)
+    assert position.liquidation_price(0.005, cross=True) == pytest.approx(expected)
+
+
+def test_position_liquidation_price_cross_equity_override():
+    ledger = Ledger(10_000.0)
+    position = _open(ledger, side="long", quantity=1.0, entry=100.0, leverage=10.0)
+    # 显式传入的 equity 覆盖账户快照。
+    assert position.liquidation_price(0.005, cross=True, equity=5_000.0) == pytest.approx(0.0)
+    assert position.liquidation_price(0.005, cross=True, equity=50.0) == pytest.approx(
+        (100.0 - 50.0) / (1.0 * 0.995)
+    )
+
+
+def test_position_liquidation_price_cross_falls_back_to_isolated_without_equity():
+    # 未提供权益快照（account_equity = 0 且未传 equity）时，cross 退回逐仓公式（保守）。
+    position = Position(
+        id="pos-x",
+        symbol="BTC/USDT:USDT",
+        side="long",
+        strategy="smc",
+        quantity=1.0,
+        entry_price=100.0,
+        stop_price=95.0,
+        take_profit=120.0,
+        leverage=10.0,
+        margin=10.0,
+        risk_amount=5.0,
+        entry_ts=1,
+    )
+    assert position.account_equity == pytest.approx(0.0)
+    assert position.liquidation_price(0.005, cross=True) == pytest.approx(
+        100.0 * (1.0 - 1.0 / 10.0 + 0.005)
+    )
+
+
 def test_ledger_mark_to_market_updates_unrealized_and_equity():
     ledger = Ledger(10_000.0)
     _open(ledger, side="long", quantity=2.0, entry=100.0)
@@ -257,6 +314,9 @@ def _live_ready(monkeypatch) -> Settings:
     monkeypatch.setenv("AXIOM_ENABLE_LIVE", "1")
     monkeypatch.setenv("AXIOM_API_KEY", "key")
     monkeypatch.setenv("AXIOM_API_SECRET", "secret")
+    # 默认交易所是欧易 OKX（永续 SWAP）：ccxt okx 下单除 key/secret 外还必须有
+    # passphrase（AXIOM_API_PASSPHRASE），因此「全部门打开」的夹具也要带上它。
+    monkeypatch.setenv("AXIOM_API_PASSPHRASE", "pass")
     return settings
 
 
@@ -297,19 +357,23 @@ def test_live_broker_missing_credentials_blocks(monkeypatch):
 def test_live_broker_status_fields_when_disabled(monkeypatch):
     monkeypatch.delenv("AXIOM_ENABLE_LIVE", raising=False)
     status = LiveBroker(Settings()).status()
-    assert set(status) == {
+    # LiveBroker.status() (execution/live.py) also exposes the full "reasons"
+    # list next to the first "reason"; assert the stable fields are present.
+    assert {
         "enabled",
         "reason",
+        "reasons",
         "setting_enabled",
         "env_enabled",
         "mode",
         "exchange",
         "testnet",
         "credentials_present",
-    }
+    } <= set(status)
+    assert isinstance(status["reasons"], list)
     assert status["enabled"] is False
     assert status["reason"]
-    assert status["exchange"] == "gate"
+    assert status["exchange"] == "okx"
     assert status["testnet"] is False
 
 

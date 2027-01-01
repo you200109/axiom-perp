@@ -151,6 +151,15 @@ def _shadow_settings(request: Any, settings: Settings | None) -> Settings:
     base = (settings or Settings()).model_copy(deep=True)
     base.trading.risk_per_trade_pct = request.risk_per_trade_pct
     base.trading.max_leverage = request.max_leverage
+    if hasattr(request, "margin_mode"):
+        base.trading.margin_mode = request.margin_mode
+    if hasattr(base.trading, "leverage_min"):
+        base.trading.leverage_min = min(
+            float(getattr(base.trading, "leverage_min", 10.0) or 10.0),
+            float(request.max_leverage or 10.0),
+        )
+    if hasattr(base.trading, "leverage_max"):
+        base.trading.leverage_max = float(request.max_leverage or 100.0)
     base.trading.max_open_positions = request.max_open_positions
     base.trading.max_drawdown_pct = request.max_drawdown_pct
     base.trading.daily_loss_limit_pct = request.daily_loss_limit_pct
@@ -201,7 +210,20 @@ def _simulate_random_trial(
     risk: RiskManager,
     bars_per_year: float,
 ) -> dict[str, float]:
-    """Run one random-entry trial under the strategy's own cost and exit rules."""
+    """Run one random-entry trial under the strategy's own cost and exit rules.
+
+    The random setup is proposed on the close of bar ``index`` and filled at
+    the open of bar ``index + 1`` with slippage - exactly like a strategy
+    signal.  From there the position is managed with the same rules as
+    :meth:`BacktestEngine.run`: stop/target fixed from the proposal bar (not
+    re-anchored on the slipped fill), stop-first handling, break-even move,
+    time stop, entry + exit fees, funding, exit slippage, the max-drawdown
+    circuit breaker and a per-UTC-day loss limit that re-arms on a new day.
+
+    An earlier version anchored the stop/target on the slipped fill and never
+    charged the entry fee, funding or exit slippage, which made the null
+    hypothesis systematically cheaper than the strategy it was compared with.
+    """
     total = len(candles)
     costs = ExecutionCosts(
         fee_bps=request.fee_bps,
@@ -219,12 +241,40 @@ def _simulate_random_trial(
     else:
         mean_width = 1.0
 
+    slip = request.slippage_bps / 10_000.0
+    exit_slip = slip
     warmup = min(20, max(0, total - 2))
-    index = warmup
     trade_index = 0
     exit_pnl: list[tuple[int, float]] = []
+    current_day: int | None = None
 
+    def _roll_day(bar_index: int) -> None:
+        """UTC day boundary: refresh the daily baseline and re-arm a daily halt."""
+        nonlocal current_day
+        day_id = int(timestamps[bar_index]) // 86_400_000
+        if day_id != current_day:
+            current_day = day_id
+            if bar_index > 0:
+                state.day_start_equity = ledger.equity
+                if state.kill_switch and state.halt_kind == "daily":
+                    state.kill_switch = False
+                    state.kill_reason = ""
+                    state.halt_kind = ""
+
+    def _sync_state(bar_close: float) -> None:
+        """Mirror BacktestEngine step 4: mark-to-market, state sync, risk check."""
+        ledger.mark_to_market(bar_close)
+        state.balance = ledger.balance
+        state.equity = ledger.equity
+        state.realized_pnl = ledger.realized_pnl
+        state.unrealized_pnl = ledger.unrealized_pnl
+        state.open_positions = ledger.open_positions
+        state.exposure = ledger.exposure
+        risk.evaluate_account(state)
+
+    index = warmup
     while index < total - 1:
+        _roll_day(index)
         side = "long" if rng.random() < long_share else "short"
         if side == "long" and not request.allow_long:
             side = "short"
@@ -237,17 +287,24 @@ def _simulate_random_trial(
             continue
         width = max(0.05, mean_width * (0.75 + 0.5 * rng.random()))
         stop_distance = width * atr_value
-        entry_price = float(opens[index + 1])
-        if entry_price <= 0:
+        reference = float(closes[index])
+        if reference <= 0:
             index += 1
             continue
         direction = 1.0 if side == "long" else -1.0
-        stop_price = entry_price - direction * stop_distance
-        target_price = entry_price + direction * stop_distance * request.target_rr
+        stop_price = reference - direction * stop_distance
+        target_price = reference + direction * stop_distance * request.target_rr
 
+        entry_index = index + 1
+        _roll_day(entry_index)
+        entry_open = float(opens[entry_index])
+        if entry_open <= 0:
+            index += 1
+            continue
+        fill = entry_open * (1.0 + slip) if side == "long" else entry_open * (1.0 - slip)
         decision = risk.evaluate(
             equity=ledger.equity,
-            entry=entry_price,
+            entry=fill,
             stop=stop_price,
             side=side,
             leverage=request.max_leverage,
@@ -261,76 +318,162 @@ def _simulate_random_trial(
             index += 1
             continue
 
-        slip = request.slippage_bps / 10_000.0
-        fill = entry_price * (1.0 + slip) if side == "long" else entry_price * (1.0 - slip)
-        effective_stop = fill - direction * stop_distance
-        effective_target = fill + direction * stop_distance * request.target_rr
-
         ledger.open_position(
             symbol=request.symbol,
             side=side,
             quantity=decision.quantity,
             entry_price=fill,
-            stop_price=effective_stop,
-            take_profit=effective_target,
+            stop_price=stop_price,
+            take_profit=target_price,
             strategy="random",
-            ts=int(timestamps[index + 1]),
+            ts=int(timestamps[entry_index]),
             leverage=request.max_leverage,
             margin=decision.margin,
             risk_amount=decision.risk_amount,
-            entry_index=index + 1,
+            entry_index=entry_index,
             signal_id=f"rnd-{trade_index}",
+            trailing_atr=atr_value if getattr(request, "trailing_stop_atr", 0) > 0 else 0.0,
         )
         position = list(ledger.positions.values())[-1]
 
-        exit_index = index + 1
-        exit_price = float(closes[exit_index])
-        exit_reason = "time_stop"
-        for probe in range(index + 1, min(total, index + 1 + max(1, request.max_hold_bars))):
+        exited = False
+        exit_index = total - 1
+        for probe in range(entry_index, total):
+            _roll_day(probe)
+            ts = int(timestamps[probe])
+            bar_open = float(opens[probe])
             bar_high = float(highs[probe])
             bar_low = float(lows[probe])
-            liquidation = position.liquidation_price(costs.maintenance_margin_rate)
-            liquid_hit = bar_low <= liquidation if direction > 0 else bar_high >= liquidation
-            stop_hit = bar_low <= position.current_stop if direction > 0 else bar_high >= position.current_stop
-            target_hit = bar_high >= position.take_profit if direction > 0 else bar_low <= position.take_profit
-            if liquid_hit:
-                exit_index, exit_price, exit_reason = probe, liquidation, "liquidation"
-                break
-            if stop_hit:
-                exit_index, exit_price, exit_reason = probe, position.current_stop, "stop"
-                break
-            if target_hit:
-                exit_index, exit_price, exit_reason = probe, position.take_profit, "target"
-                break
-            risk_distance = position.risk_distance
-            if risk_distance > 0:
-                move = request.break_even_after_r * risk_distance
-                favorable = (
-                    position.unrealized_pnl(bar_high) if direction > 0 else position.unrealized_pnl(bar_low)
+            bar_close = float(closes[probe])
+            if not exited:
+                stop_hit = (
+                    bar_low <= position.current_stop
+                    if direction > 0
+                    else bar_high >= position.current_stop
                 )
-                if favorable >= position.quantity * move:
-                    if direction > 0:
-                        position.current_stop = max(position.current_stop, position.entry_price)
-                    else:
-                        position.current_stop = min(position.current_stop, position.entry_price)
-            if probe - (index + 1) >= max(1, request.max_hold_bars) - 1:
-                exit_index, exit_price, exit_reason = probe, float(closes[probe]), "time_stop"
+                target_hit = (
+                    bar_high >= position.take_profit
+                    if direction > 0
+                    else bar_low <= position.take_profit
+                )
+                liquidation = position.liquidation_price(
+                    costs.maintenance_margin_rate,
+                    cross=getattr(request, "margin_mode", "cross") == "cross",
+                    equity=ledger.equity - position.unrealized_pnl(),
+                )
+                liquid_hit = bar_low <= liquidation if direction > 0 else bar_high >= liquidation
+
+                def _exit_fill(reference_price: float) -> float:
+                    return (
+                        reference_price * (1.0 - exit_slip)
+                        if direction > 0
+                        else reference_price * (1.0 + exit_slip)
+                    )
+
+                if liquid_hit:
+                    ledger.close_position(
+                        position.id,
+                        min(bar_open, liquidation) if direction > 0 else max(bar_open, liquidation),
+                        ts,
+                        "liquidation",
+                        bars_held=probe - entry_index,
+                    )
+                    exited = True
+                elif stop_hit:
+                    ref_stop = (
+                        min(bar_open, position.current_stop)
+                        if direction > 0
+                        else max(bar_open, position.current_stop)
+                    )
+                    ledger.close_position(
+                        position.id,
+                        _exit_fill(ref_stop),
+                        ts,
+                        "stop",
+                        bars_held=probe - entry_index,
+                    )
+                    exited = True
+                elif target_hit:
+                    ledger.close_position(
+                        position.id,
+                        position.take_profit,
+                        ts,
+                        "target",
+                        bars_held=probe - entry_index,
+                    )
+                    exited = True
+                else:
+                    risk_distance = position.risk_distance
+                    if risk_distance > 0:
+                        move = request.break_even_after_r * risk_distance
+                        favorable = (
+                            position.unrealized_pnl(bar_high)
+                            if direction > 0
+                            else position.unrealized_pnl(bar_low)
+                        )
+                        if favorable >= position.quantity * move:
+                            if direction > 0:
+                                position.current_stop = max(
+                                    position.current_stop, position.entry_price
+                                )
+                            else:
+                                position.current_stop = min(
+                                    position.current_stop, position.entry_price
+                                )
+                    if getattr(request, "trailing_stop_atr", 0) > 0 and position.trailing_atr > 0:
+                        best = position.max_favorable
+                        if best <= 0 or (bar_high > best if direction > 0 else bar_low < best):
+                            best = bar_high if direction > 0 else bar_low
+                        position.max_favorable = best
+                        position.advance_trailing(best, position.trailing_atr, request.trailing_stop_atr)
+                    held = probe - entry_index
+                    if request.max_hold_bars > 0 and held >= request.max_hold_bars:
+                        ledger.close_position(
+                            position.id,
+                            _exit_fill(bar_close),
+                            ts,
+                            "time_stop",
+                            bars_held=held,
+                        )
+                        exited = True
+            if (
+                request.funding_interval_bars > 0
+                and (probe + 1) % request.funding_interval_bars == 0
+            ):
+                ledger.apply_funding(ts)
+            _sync_state(bar_close)
+            if exited:
+                exit_index = probe
                 break
 
-        ledger.close_position(
-            position.id,
-            exit_price,
-            int(timestamps[exit_index]),
-            exit_reason,
-            bars_held=max(0, exit_index - (index + 1)),
-        )
+        if not exited:
+            # Still open at the end of the data: flatten at the last close.
+            last = total - 1
+            final_close = float(closes[last])
+            ledger.close_position(
+                position.id,
+                final_close * (1.0 - exit_slip)
+                if direction > 0
+                else final_close * (1.0 + exit_slip),
+                int(timestamps[last]),
+                "end_of_data",
+                bars_held=last - entry_index,
+            )
+            exit_index = last
+
         trade = ledger.trades[-1] if ledger.trades else None
         if trade is not None:
+            # Same reconciliation as BacktestEngine.run: fold the entry fee and
+            # funding (already debited from cash) into the trade's PnL / R.
+            extra = trade.entry_fee + trade.funding
+            if extra:
+                trade.pnl -= extra
+                trade.pnl_pct = safe_div(trade.pnl, max(trade.margin, 1e-9), 0.0) * 100.0
+                if trade.risk_amount > 0:
+                    trade.r_multiple = trade.pnl / trade.risk_amount
             exit_pnl.append((exit_index, trade.pnl))
         trade_index += 1
-        index = exit_index + 1
-        if state.kill_switch:
-            break
+        index = exit_index
 
     # Rebuild an equity curve on the *same bar grid* as the strategy backtest so
     # that annualised metrics stay comparable.

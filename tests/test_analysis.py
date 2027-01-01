@@ -463,6 +463,32 @@ def test_default_strategies_can_reach_default_confidence_gate(candles_720):
         assert signal.strategy in {"pb", "smc", "ifvg", "ote"}
 
 
+def test_pb_confidence_ceiling_and_opt_in_trend_alignment(candles_720):
+    """PB tops out at 68 with the legacy scoring, so at min_confidence=70 it is silent.
+
+    The opt-in ``pb_credit_trend_alignment`` flag credits the EMA trend the
+    setup already requires; it is OFF by default (candidate only, not gated).
+    """
+    legacy_70 = SMCEngine(
+        StrategyConfig(enabled_strategies=["pb"], min_confidence=70.0)
+    ).run(candles_720)
+    assert legacy_70.signals == []
+    fixed_70 = SMCEngine(
+        StrategyConfig(
+            enabled_strategies=["pb"],
+            min_confidence=70.0,
+            pb_credit_trend_alignment=True,
+        )
+    ).run(candles_720)
+    assert fixed_70.signals
+    assert all(
+        signal.strategy == "pb" and signal.confidence >= 70.0
+        for signal in fixed_70.signals
+    )
+    default_cfg = SMCEngine(StrategyConfig(enabled_strategies=["pb"])).run(candles_720)
+    assert default_cfg.signals  # legacy scoring still fires at the default 68 gate
+
+
 def test_analysis_last_index_uses_candle_count(candles):
     result = SMCEngine().run(candles.head(10).reset_index(drop=True))
     assert result.last_index == 9

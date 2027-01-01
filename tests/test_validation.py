@@ -240,3 +240,77 @@ def test_trades_as_records_serialises_trade_records():
     records = trades_as_records([trade])
     assert records == [trade.to_dict()]
     assert records[0]["id"] == "t-1"
+
+
+def _random_trial_avg_r(frame, request, seeds):
+    import random
+
+    from axiom_perp.analysis.indicators import wilder_atr
+    from axiom_perp.backtest.validation import (
+        _shadow_settings,
+        _simulate_random_trial,
+        _strategy_geometry,
+    )
+    from axiom_perp.risk.manager import RiskManager
+
+    highs = frame["high"].to_numpy(dtype="float64")
+    lows = frame["low"].to_numpy(dtype="float64")
+    opens = frame["open"].to_numpy(dtype="float64")
+    closes = frame["close"].to_numpy(dtype="float64")
+    timestamps = frame["ts"].to_numpy(dtype="int64")
+    atr = wilder_atr(highs, lows, closes, 14)
+    widths, long_share = _strategy_geometry(frame, request, highs, lows, closes, atr)
+    risk = RiskManager(_shadow_settings(request, None), None)
+    return [
+        _simulate_random_trial(
+            frame,
+            request,
+            random.Random(seed),
+            widths,
+            long_share,
+            highs,
+            lows,
+            opens,
+            closes,
+            timestamps,
+            atr,
+            risk,
+            35040.0,
+        )["avg_r"]
+        for seed in seeds
+    ]
+
+
+def test_random_control_pays_the_same_costs_as_the_backtest(candles):
+    """Regression: the null control must not be cheaper than the strategy.
+
+    The previous implementation anchored the stop/target on the slipped fill and
+    never charged the entry fee, funding or exit slippage, so the null hypothesis
+    was systematically cheaper than the strategy it was compared with.
+    """
+    frame = candles.iloc[:300].reset_index(drop=True)
+    seeds = list(range(100, 115))
+    # Stress the two costs (16 bps fee, 50 bps slippage) so the signal clearly
+    # exceeds the path noise of this 15-trial mean under any exit geometry
+    # (e.g. with the default ATR trailing stop enabled).
+    cheap = _random_trial_avg_r(
+        frame,
+        BacktestRequest(limit=300, fee_bps=0.0, slippage_bps=0.0, funding_rate_bps=0.0),
+        seeds,
+    )
+    costly = _random_trial_avg_r(
+        frame,
+        BacktestRequest(limit=300, fee_bps=16.0, slippage_bps=0.0, funding_rate_bps=0.0),
+        seeds,
+    )
+    slipped = _random_trial_avg_r(
+        frame,
+        BacktestRequest(limit=300, fee_bps=0.0, slippage_bps=50.0, funding_rate_bps=0.0),
+        seeds,
+    )
+
+    def mean(values):
+        return sum(values) / len(values)
+
+    assert mean(cheap) > mean(costly) + 0.05
+    assert mean(cheap) > mean(slipped) + 0.05

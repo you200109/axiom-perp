@@ -689,6 +689,15 @@ class ResilientProvider:
             "binance": BinanceFuturesProvider(timeout=timeout),
             "bybit": BybitFuturesProvider(timeout=timeout),
         }
+        # OKX (欧易) public REST provider.  Imported lazily: ``okx.py`` imports
+        # ``split_symbol`` from this module, so a top-level import would be a
+        # circular import.
+        try:
+            from .okx_provider import OkxFuturesProvider
+
+            self._live["okx"] = OkxFuturesProvider(timeout=timeout)
+        except Exception as exc:  # pragma: no cover - defensive
+            LOGGER.warning("okx provider unavailable: %s", exc)
         self._ccxt_provider: CcxtProvider | None = None
         self._ccxt_failed = False
         self._preferred: DataProvider | None = None
@@ -718,6 +727,12 @@ class ResilientProvider:
         chain: list[DataProvider] = []
         if self._preferred is not None:
             chain.append(self._preferred)
+        # When the configured venue is OKX (execution.exchange = "okx"), OKX
+        # public candles lead the chain so the strategies / backtests / paper
+        # desk are fed by OKX itself, not only the read-only /api/okx/* layer.
+        okx_provider = self._live.get("okx")
+        if okx_provider is not None and self._okx_venue() and okx_provider not in chain:
+            chain.append(okx_provider)
         if self._live["gate"] not in chain:
             chain.append(self._live["gate"])
         ccxt_provider = self._ccxt()
@@ -727,6 +742,10 @@ class ResilientProvider:
         chain.append(self._live["bybit"])
         chain.extend(fallback)
         return chain
+
+    def _okx_venue(self) -> bool:
+        """True when the configured exchange is OKX / 欧易 (``okx`` / ``okex``)."""
+        return str(self.exchange_id or "").strip().lower() in {"okx", "okex"}
 
     def _ccxt(self) -> CcxtProvider | None:
         """Build (and cache) the ccxt provider; ``None`` when ccxt is unusable."""

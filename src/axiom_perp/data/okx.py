@@ -91,17 +91,21 @@ def _make_official_transport(timeout: float) -> httpx.BaseTransport:
 
     fallback_hosts = {"www.okx.reise", "okx.reise"}
 
+    # SyncBackend.connect_tcp maps OSError -> httpcore.ConnectError (not an
+    # OSError subclass), so the fallback must catch ConnectError as well.
+    connect_failures = (OSError, httpcore.ConnectError)
+
     class _FallbackBackend(SyncBackend):
         def connect_tcp(self, host: str, port: int, timeout: float | None = None, local_address: str | None = None, socket_options: Any = None):  # type: ignore[override]
             try:
                 return super().connect_tcp(host, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
-            except OSError as first_exc:
+            except connect_failures as first_exc:
                 if host not in fallback_hosts:
                     raise
                 for ip in OKX_DNS_FALLBACK_IPS:
                     try:
                         return super().connect_tcp(ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
-                    except OSError:
+                    except connect_failures:
                         continue
                 raise first_exc
 

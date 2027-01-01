@@ -899,6 +899,9 @@ class SMCEngine:
                 f"订单块 {block.bottom:.2f}-{block.top:.2f} 回踩确认",
             ]
             factors = ["order_block", "structure_bos"]
+            if self.config.pb_credit_trend_alignment:
+                factors.append("trend_alignment")
+                reasons.append("均线方向一致（多头）")
             if volume_ratio > 1.15:
                 factors.append("volume")
                 reasons.append("突破时成交量放大")
@@ -937,6 +940,9 @@ class SMCEngine:
                 f"订单块 {block.bottom:.2f}-{block.top:.2f} 回踩确认（做空）",
             ]
             factors = ["order_block", "structure_bos"]
+            if self.config.pb_credit_trend_alignment:
+                factors.append("trend_alignment")
+                reasons.append("均线方向一致（空头）")
             if volume_ratio > 1.15:
                 factors.append("volume")
                 reasons.append("跌破时成交量放大")

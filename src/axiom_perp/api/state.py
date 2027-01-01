@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import deque
 from datetime import datetime, timezone
@@ -62,6 +63,9 @@ class AppState:
         self.optimizer = WalkForwardOptimizer(self.settings, self.backtest_engine)
         self.evolution = EvolutionLoop(self.settings, self.data, self.optimizer, self.storage)
         self.live = LiveBroker(self.settings)
+        self.live.bind_storage(self.storage)
+        self._live_heartbeat_stop = threading.Event()
+        self._live_heartbeat_thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._optimizations: dict[str, OptimizerResult] = {}
         self._evolution_runs: dict[str, EvolutionReport] = {}
@@ -80,7 +84,7 @@ class AppState:
         with self._lock:
             self.settings = load_settings()
             self.data.settings = self.settings
-            self.desk.settings = self.settings
+            self.desk.apply_settings(self.settings)
             self.backtest_engine.settings = self.settings
             self.optimizer.settings = self.settings
             self.evolution.settings = self.settings
@@ -866,6 +870,75 @@ class AppState:
         # Self-iteration scheduler (no-op unless ``evolution.enabled`` is on).
         self.start_evolution_scheduler()
 
+        # Live heartbeat / equity snapshot: only when the channel is armed.
+        # While any hard lock is closed this is a no-op - it never builds a
+        # client or touches the exchange.
+        self.start_live_heartbeat()
+
+    # --------------------------------------------------------- live heartbeat
+    def start_live_heartbeat(self) -> bool:
+        """Start the background heartbeat when (and only when) live is armed."""
+        try:
+            if not self.live.enabled():
+                return False
+            if self._live_heartbeat_thread is not None and self._live_heartbeat_thread.is_alive():
+                return True
+            self._live_heartbeat_stop.clear()
+            self._live_heartbeat_thread = threading.Thread(
+                target=self._live_heartbeat_loop,
+                name="axiom-live-heartbeat",
+                daemon=True,
+            )
+            self._live_heartbeat_thread.start()
+            return True
+        except Exception:  # pragma: no cover - heartbeat is best effort
+            LOGGER.exception("启动实盘心跳失败")
+            return False
+
+    def live_heartbeat_once(self) -> dict[str, Any] | None:
+        """Fetch the account, refresh the risk state and persist one snapshot."""
+        try:
+            snapshot = self.live.fetch_account()
+            state = self.live.refresh_risk_state(snapshot, storage=self.storage)
+        except Exception as exc:  # noqa: BLE001 - heartbeat must never crash the app
+            LOGGER.warning("实盘心跳失败：%s", exc)
+            return None
+        payload = {
+            "account": snapshot.to_dict(),
+            "risk_state": state.to_dict(),
+            "blocking_reason": self.live.blocking_reason(),
+            "testnet": self.live.testnet,
+            "exchange": self.live.exchange_id,
+        }
+        try:
+            self.storage.save_live_heartbeat(payload, utc_now_ms())
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("实盘心跳落盘失败：%s", exc)
+        return payload
+
+    def _live_heartbeat_loop(self) -> None:
+        try:
+            interval = float(os.getenv("AXIOM_LIVE_HEARTBEAT_SECONDS", "60") or 60)
+        except (TypeError, ValueError):
+            interval = 60.0
+        interval = max(5.0, min(interval, 3600.0))
+        while not self._live_heartbeat_stop.is_set():
+            try:
+                self.live_heartbeat_once()
+            except Exception:  # pragma: no cover
+                LOGGER.exception("实盘心跳循环异常")
+            self._live_heartbeat_stop.wait(interval)
+
+    def stop_live_heartbeat(self) -> None:
+        """Stop the live heartbeat thread (if it was ever started)."""
+        try:
+            self._live_heartbeat_stop.set()
+            thread = self._live_heartbeat_thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
+        except Exception:  # pragma: no cover
+            pass
+
     # -------------------------------------------------------------- webhooks
     def allow_webhook(self, now_ms: int, limit: int = 15, window_ms: int = 180_000) -> bool:
         """Mirror TradingView's own 15-alerts-per-3-minutes ceiling."""
@@ -897,6 +970,14 @@ class AppState:
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
         except Exception:  # pragma: no cover
+            pass
+        try:
+            self.stop_live_heartbeat()
+        except Exception:  # pragma: no cover
+            pass
+        try:
+            self.live.close()
+        except Exception:  # pragma: no cover - shutdown must never raise
             pass
         try:
             self.desk.stop()

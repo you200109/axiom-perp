@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ..analysis.engine import SMCEngine
+from ..analysis.indicators import wilder_atr
 from ..config import Settings, StrategyConfig
 from ..data.models import InstrumentSpec
 from ..execution.ledger import ExecutionCosts, Ledger
@@ -39,7 +40,8 @@ class BacktestRequest:
     funding_rate_bps: float = 1.0
     funding_interval_bars: int = 32
     risk_per_trade_pct: float = 1.0
-    max_leverage: float = 3.0
+    max_leverage: float = 100.0
+    margin_mode: str = "cross"
     max_open_positions: int = 1
     max_drawdown_pct: float = 15.0
     daily_loss_limit_pct: float = 3.0
@@ -54,9 +56,11 @@ class BacktestRequest:
     max_hold_bars: int = 96
     stop_buffer_atr: float = 0.18
     break_even_after_r: float = 1.0
+    trailing_stop_atr: float = 3.0
     sweep_lookback: int = 6
     signal_cooldown_bars: int = 6
     ote_max_age_bars: int = 72
+    pb_credit_trend_alignment: bool = False
     vp_lookback: int = 96
     vp_bins: int = 32
     vp_value_area_pct: float = 0.70
@@ -83,9 +87,11 @@ class BacktestRequest:
             max_hold_bars=self.max_hold_bars,
             stop_buffer_atr=self.stop_buffer_atr,
             break_even_after_r=self.break_even_after_r,
+            trailing_stop_atr=self.trailing_stop_atr,
             sweep_lookback=self.sweep_lookback,
             signal_cooldown_bars=self.signal_cooldown_bars,
             ote_max_age_bars=self.ote_max_age_bars,
+            pb_credit_trend_alignment=self.pb_credit_trend_alignment,
             vp_lookback=self.vp_lookback,
             vp_bins=self.vp_bins,
             vp_value_area_pct=self.vp_value_area_pct,
@@ -166,6 +172,7 @@ class BacktestEngine:
             funding_rate_bps=self.settings.execution.funding_rate_bps,
             risk_per_trade_pct=self.settings.trading.risk_per_trade_pct,
             max_leverage=self.settings.trading.max_leverage,
+            margin_mode=getattr(self.settings.trading, "margin_mode", "cross"),
             max_open_positions=self.settings.trading.max_open_positions,
             max_drawdown_pct=self.settings.trading.max_drawdown_pct,
             daily_loss_limit_pct=self.settings.trading.daily_loss_limit_pct,
@@ -180,7 +187,11 @@ class BacktestEngine:
             max_hold_bars=self.settings.strategy.max_hold_bars,
             stop_buffer_atr=self.settings.strategy.stop_buffer_atr,
             break_even_after_r=self.settings.strategy.break_even_after_r,
+            trailing_stop_atr=self.settings.strategy.trailing_stop_atr,
             sweep_lookback=self.settings.strategy.sweep_lookback,
+            signal_cooldown_bars=self.settings.strategy.signal_cooldown_bars,
+            ote_max_age_bars=self.settings.strategy.ote_max_age_bars,
+            pb_credit_trend_alignment=self.settings.strategy.pb_credit_trend_alignment,
             vp_lookback=self.settings.strategy.vp_lookback,
             vp_bins=self.settings.strategy.vp_bins,
             vp_value_area_pct=self.settings.strategy.vp_value_area_pct,
@@ -232,9 +243,17 @@ class BacktestEngine:
         shadow = self.settings.model_copy(deep=True)
         shadow.trading.risk_per_trade_pct = request.risk_per_trade_pct
         shadow.trading.max_leverage = request.max_leverage
+        shadow.trading.margin_mode = request.margin_mode
         shadow.trading.max_open_positions = request.max_open_positions
         shadow.trading.max_drawdown_pct = request.max_drawdown_pct
         shadow.trading.daily_loss_limit_pct = request.daily_loss_limit_pct
+        if hasattr(shadow.trading, "leverage_min"):
+            shadow.trading.leverage_min = min(
+                float(getattr(shadow.trading, "leverage_min", 10.0) or 10.0),
+                float(request.max_leverage or 10.0),
+            )
+        if hasattr(shadow.trading, "leverage_max"):
+            shadow.trading.leverage_max = float(request.max_leverage or 100.0)
         risk = RiskManager(shadow, self.spec)
 
         state = AccountState(balance=request.starting_equity, equity=request.starting_equity)
@@ -247,11 +266,28 @@ class BacktestEngine:
         opens = candles["open"].to_numpy(dtype="float64")
         closes = candles["close"].to_numpy(dtype="float64")
         timestamps = candles["ts"].to_numpy(dtype="int64")
+        atr_series = wilder_atr(highs, lows, closes, 14) if request.trailing_stop_atr > 0 else None
         benchmark_base = float(closes[0]) if len(closes) else 0.0
         both_hit = 0
+        current_day: int | None = None
 
         for index in range(len(candles)):
             ts = int(timestamps[index])
+            day_id = ts // 86_400_000
+            if day_id != current_day:
+                current_day = day_id
+                if index > 0:
+                    # A new UTC day re-arms the *daily* loss limit against the
+                    # equity at the day boundary.  The max-drawdown circuit
+                    # breaker stays latched for the rest of the run (it is a
+                    # hard stop, not a per-day limit).  Without this reset the
+                    # daily limit behaved as a permanent cumulative-loss halt:
+                    # one -3% day silently stopped trading for the whole test.
+                    state.day_start_equity = ledger.equity
+                    if state.kill_switch and state.halt_kind == "daily":
+                        state.kill_switch = False
+                        state.kill_reason = ""
+                        state.halt_kind = ""
             bar_open = float(opens[index])
             bar_high = float(highs[index])
             bar_low = float(lows[index])
@@ -297,6 +333,7 @@ class BacktestEngine:
                     signal_id=signal.id,
                     confidence=signal.confidence,
                     reasons=list(signal.reasons),
+                    trailing_atr=float(atr_series[index]) if atr_series is not None and index < len(atr_series) else 0.0,
                 )
             pending.clear()
 
@@ -315,7 +352,13 @@ class BacktestEngine:
                     if direction > 0
                     else bar_low <= position.take_profit
                 )
-                liquidation = position.liquidation_price(costs.maintenance_margin_rate)
+                liquidation = position.liquidation_price(
+                    costs.maintenance_margin_rate,
+                    cross=getattr(request, "margin_mode", "cross") == "cross",
+                    # Cross equity backing this position: total equity minus the
+                    # position's own unrealized PnL (see Position.liquidation_price).
+                    equity=ledger.equity - position.unrealized_pnl(),
+                )
                 liquid_hit = (
                     bar_low <= liquidation if direction > 0 else bar_high >= liquidation
                 )
@@ -363,6 +406,15 @@ class BacktestEngine:
                             position.current_stop = max(position.current_stop, position.entry_price)
                         else:
                             position.current_stop = min(position.current_stop, position.entry_price)
+                # ATR trailing stop (after break-even): anchor on the best price
+                # seen since entry and keep the stop `trailing_stop_atr * ATR`
+                # away from it.  Trailing therefore wins whenever it is tighter.
+                if request.trailing_stop_atr > 0 and position.trailing_atr > 0:
+                    best = position.max_favorable
+                    if best <= 0 or (bar_high > best if direction > 0 else bar_low < best):
+                        best = bar_high if direction > 0 else bar_low
+                    position.max_favorable = best
+                    position.advance_trailing(best, position.trailing_atr, request.trailing_stop_atr)
                 held = index - max(position.entry_index, 0)
                 if request.max_hold_bars > 0 and held >= request.max_hold_bars:
                     ledger.close_position(

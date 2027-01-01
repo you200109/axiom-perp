@@ -24,6 +24,11 @@ class Position:
     entry_index: int = -1
     initial_stop: float = 0.0
     current_stop: float = 0.0
+    trailing_atr: float = 0.0  # ATR at entry, used when trailing_stop_atr > 0
+    max_favorable: float = 0.0  # best price seen since entry (ATR trailing anchor)
+    # 全仓（cross）强平需要账户权益快照；由 Ledger.open_position / mark_to_market
+    # 写入，0 表示「未提供」，此时 cross 强平退回逐仓公式（保守）。逐仓不使用。
+    account_equity: float = 0.0
     mark_price: float = 0.0
     fees_paid: float = 0.0
     funding_paid: float = 0.0
@@ -62,13 +67,81 @@ class Position:
         mark = self.mark_price if price is None else price
         return (mark - self.entry_price) * self.quantity * self.direction
 
-    def liquidation_price(self, maintenance_rate: float = 0.005) -> float:
-        """Isolated-margin liquidation estimate."""
+    def liquidation_price(
+        self,
+        maintenance_rate: float = 0.005,
+        *,
+        cross: bool = False,
+        equity: float | None = None,
+    ) -> float:
+        """Liquidation price of the position under isolated or cross margin.
+
+        Isolated (``cross=False``, default): only the position margin
+        (``notional / leverage``) is lost before the maintenance margin is
+        reached::
+
+            long : entry * (1 - 1/leverage + mmr)
+            short: entry * (1 + 1/leverage - mmr)
+
+        Cross (``cross=True``, 全仓永续): the whole account equity backs the
+        position.  With ``N = |qty| * entry`` (notional at entry),
+        ``E`` = account equity *excluding this position's own unrealized PnL*
+        (wallet balance + unrealized PnL of the other positions) and ``mm`` =
+        the maintenance margin rate, the position is liquidated when the loss
+        on the position plus the maintenance requirement exhausts the equity::
+
+            long : p = (N - E) / (|qty| * (1 - mm))    -> 0 when N <= E
+            short: p = (N + E) / (|qty| * (1 + mm))
+
+        A long is therefore not liquidatable on price (the result is 0.0) as
+        long as the equity covers the notional; the isolated formula would
+        report ``entry * (1 - 1/leverage + mmr)`` regardless of the account,
+        which is what produced the spurious "early liquidation" at high
+        leverage.
+
+        ``E`` must exclude the position's own unrealized PnL: including it
+        would double-count the very loss that drives the position towards
+        liquidation (a losing position would move its own liquidation price
+        closer at twice the correct rate and be stopped out almost at once).
+        ``equity`` overrides ``E``; when omitted the snapshot stored on the
+        position (``account_equity``, written by the Ledger) is used.  With
+        neither (0.0) the cross branch falls back to the isolated formula,
+        which is the conservative (earlier) liquidation level.
+        """
         leverage = max(self.leverage, 1.0)
         maintenance = max(maintenance_rate, 0.0)
+        quantity = abs(self.quantity)
+        if cross and quantity > 0:
+            available = self.account_equity if equity is None else float(equity)
+            if available > 0:
+                notional = quantity * self.entry_price
+                if self.side == "long":
+                    buffer = (notional - available) / (quantity * (1.0 - maintenance))
+                    return max(buffer, 0.0)
+                return (notional + available) / (quantity * (1.0 + maintenance))
         if self.side == "long":
             return self.entry_price * (1.0 - 1.0 / leverage + maintenance)
         return self.entry_price * (1.0 + 1.0 / leverage - maintenance)
+
+    def advance_trailing(self, best_price: float, atr: float, multiple: float) -> None:
+        """Tighten ``current_stop`` to ``best_price -/+ multiple * atr``.
+
+        Long: ``best_price`` is the highest high since entry; short: the lowest
+        low.  The stop only ever moves in the profitable direction; a candidate
+        that would cross the take-profit is ignored (the target wins).
+        """
+        if multiple <= 0 or atr <= 0:
+            return
+        if self.side == "long":
+            candidate = best_price - multiple * atr
+            if candidate < self.current_stop or (self.take_profit > 0 and candidate >= self.take_profit):
+                return
+            self.current_stop = candidate
+        else:
+            candidate = best_price + multiple * atr
+            if candidate > self.current_stop or (self.take_profit > 0 and candidate <= self.take_profit):
+                return
+            self.current_stop = candidate
 
     def to_dict(self) -> dict[str, Any]:
         return {

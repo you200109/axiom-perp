@@ -488,6 +488,29 @@ def live_status(request: Request) -> dict[str, Any]:
     return runtime.live.status()
 
 
+@router.get("/live/diagnostics")
+def live_diagnostics(request: Request) -> dict[str, Any]:
+    """Extended, secret-free live-channel diagnostics (never prints keys)."""
+    runtime = _state(request)
+    return runtime.live.diagnostics()
+
+
+@router.get("/live/account")
+def live_account(request: Request) -> dict[str, Any]:
+    """Read-only account snapshot + account-level risk state (403 until armed)."""
+    runtime = _state(request)
+    reason = runtime.live.blocking_reason()
+    if reason:
+        raise HTTPException(status_code=403, detail=reason)
+    snapshot = runtime.live.fetch_account()
+    state = runtime.live.refresh_risk_state(snapshot, storage=runtime.storage)
+    return {
+        "account": snapshot.to_dict(),
+        "risk_state": state.to_dict(),
+        "heartbeat": runtime.storage.latest_live_heartbeat(),
+    }
+
+
 @router.post("/live/order")
 def live_order(request: Request, payload: LiveOrderPayload) -> dict[str, Any]:
     """Place a real order - only reachable when every safety switch is on.
@@ -496,6 +519,12 @@ def live_order(request: Request, payload: LiveOrderPayload) -> dict[str, Any]:
     ``AXIOM_ENABLE_LIVE=true`` in the environment, ``execution.mode == "live"``
     and exchange credentials present.  Missing any one returns 403 with the
     concrete reason, so the endpoint is safe to expose.
+
+    Opening orders (``reduce_only`` false) additionally pass the same
+    ``RiskManager`` limits the paper desk uses (per-trade risk budget, max open
+    positions, exposure cap, daily-loss / drawdown breaker) against the real
+    exchange account; a rejected order is audited and returns HTTP 409.
+    Closing orders always pass, even with the breaker armed.
     """
     runtime = _state(request)
     reason = runtime.live.blocking_reason()
@@ -515,9 +544,54 @@ def live_order(request: Request, payload: LiveOrderPayload) -> dict[str, Any]:
         strategy=payload.strategy,
         client_order_id=payload.client_order_id,
     )
+    if not order.reduce_only:
+        verdict = runtime.live.account_gate(order, storage=runtime.storage)
+        if not verdict.approved:
+            runtime.storage.audit(
+                "live_order_risk_rejected",
+                str({"request": order.to_dict(), "verdict": verdict.to_dict()}),
+                utc_now_ms(),
+            )
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "风控拒绝：" + "；".join(verdict.reasons), "verdict": verdict.to_dict()},
+            )
     result = runtime.live.place_order(order)
     runtime.storage.audit("live_order", str(result.to_dict()), utc_now_ms())
     return result.to_dict()
+
+
+@router.post("/live/cancel-all")
+def live_cancel_all(request: Request, symbol: str = "") -> dict[str, Any]:
+    """Emergency: cancel every resting order (403 until the channel is armed)."""
+    runtime = _state(request)
+    reason = runtime.live.blocking_reason()
+    if reason:
+        raise HTTPException(status_code=403, detail=reason)
+    response = runtime.live.cancel_all_orders(symbol)
+    runtime.storage.audit("live_cancel_all", str({"symbol": symbol, "response": response}), utc_now_ms())
+    return {"ok": True, "symbol": symbol, "response": response}
+
+
+@router.post("/live/flatten")
+def live_flatten(request: Request) -> dict[str, Any]:
+    """Emergency: flatten every open position (403 until the channel is armed)."""
+    runtime = _state(request)
+    reason = runtime.live.blocking_reason()
+    if reason:
+        raise HTTPException(status_code=403, detail=reason)
+    results = runtime.live.close_all_positions()
+    payload = [item.to_dict() for item in results]
+    runtime.storage.audit("live_flatten", str(payload), utc_now_ms())
+    return {"ok": all(item.ok for item in results), "results": payload}
+
+
+@router.get("/live/heartbeats")
+def live_heartbeats(request: Request, limit: int = 50) -> dict[str, Any]:
+    """Recent persisted live heartbeat / equity snapshots (no gate needed: read-only)."""
+    runtime = _state(request)
+    limit = max(1, min(int(limit), 500))
+    return {"heartbeats": runtime.storage.list_live_heartbeats(limit=limit)}
 
 
 @router.post("/tv/webhook", response_model=WebhookResponse)

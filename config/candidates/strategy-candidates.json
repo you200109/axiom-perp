@@ -1,0 +1,1249 @@
+{
+  "schema": 1,
+  "generated_at": "2027-01-01",
+  "project": "axiom-perp",
+  "source_report": "docs/strategy-improvement-report.md",
+  "warning": "本文件中的候选参数【全部未获采纳】。未经 docs/strategy-improvement-report.md 定义的闸门（随机对照 p<0.05 且 ≥95 百分位 + 样本外门槛），任何候选都不得写入 config/settings.json 或默认 enabled_strategies。",
+  "gate_definition": {
+    "data": "Gate.io 公共 REST 真实行情：BTC/ETH × 15m/1h 各 5999 根（15m 2026-10-30 06:15→2026-12-31 17:45 UTC；1h 2026-04-25 19:00→2026-12-31 17:00 UTC）",
+    "reference_config": "线程1基线快照：swing_length=4, max_leverage=3, min_confidence=70, min_rr=2.0, target_rr=2.5, max_open_positions=2, fee 4bps, slippage 1.5bps, funding 0.01bps, daily_loss 3%, max_dd 15%",
+    "primary_metric": "avg_r（逐笔净 R，含手续费/滑点/funding）",
+    "random_control": "同一退出几何与同一成本模型的随机入场对照；200 trials，seed 20240101，alpha 0.05",
+    "full_sample": "p<0.05 且 百分位≥95 且 成交≥20 笔",
+    "out_of_sample": "末 30% 窗口（200 根预热冷启动回测）：p<0.05 且 ≥95 百分位，且 trades≥8、sharpe≥0、total_return≥-2%",
+    "adoption": "部署配置（enabled_strategies=pb/ifvg/smc/ote 同开）下，全样本显著 + 样本外显著 + 样本外质量门槛全部满足，且在多个品种/周期上可复现"
+  },
+  "adopted": [],
+  "candidates": [
+    {
+      "id": "pb-trend-alignment",
+      "status": "rejected",
+      "summary": "PB 置信度上限 68 < 70 导致永不发信号；候选修复给 PB 补记 trend_alignment(+10)（默认关闭的开关 pb_credit_trend_alignment）。实盘配置(lev3)下 4 个序列均未过闸门。",
+      "patch": {
+        "strategy": {
+          "pb_credit_trend_alignment": true
+        }
+      },
+      "gate_evidence_lev3": {
+        "BTC|15m": {
+          "pb_only": {
+            "trades": 133,
+            "avg_r": -0.001,
+            "win_rate_pct": 28.6,
+            "total_return_pct": -1.94,
+            "sharpe": -0.06,
+            "full_p": 0.323569,
+            "full_pct": 60.5,
+            "full_pass": false,
+            "oos_trades": 48,
+            "oos_avg_r": 0.0326,
+            "oos_p": 0.231586,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          },
+          "full_config": {
+            "trades": 122,
+            "avg_r": -0.0933,
+            "win_rate_pct": 24.6,
+            "total_return_pct": -12.09,
+            "sharpe": -1.63,
+            "full_p": 0.397231,
+            "full_pct": 51.0,
+            "full_pass": false,
+            "oos_trades": 61,
+            "oos_avg_r": -0.0472,
+            "oos_p": 0.31942,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          }
+        },
+        "ETH|15m": {
+          "pb_only": {
+            "trades": 155,
+            "avg_r": 0.0987,
+            "win_rate_pct": 29.0,
+            "total_return_pct": 14.24,
+            "sharpe": 1.84,
+            "full_p": 0.12711,
+            "full_pct": 94.5,
+            "full_pass": false,
+            "oos_trades": 45,
+            "oos_avg_r": 0.1523,
+            "oos_p": 0.150048,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          },
+          "full_config": {
+            "trades": 74,
+            "avg_r": -0.142,
+            "win_rate_pct": 24.3,
+            "total_return_pct": -10.82,
+            "sharpe": -1.9,
+            "full_p": 0.491351,
+            "full_pct": 42.5,
+            "full_pass": false,
+            "oos_trades": 61,
+            "oos_avg_r": -0.2485,
+            "oos_p": 0.833192,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          }
+        },
+        "BTC|1h": {
+          "pb_only": {
+            "trades": 89,
+            "avg_r": -0.1162,
+            "win_rate_pct": 25.8,
+            "total_return_pct": -10.73,
+            "sharpe": -0.91,
+            "full_p": 0.488004,
+            "full_pct": 44.5,
+            "full_pass": false,
+            "oos_trades": 57,
+            "oos_avg_r": 0.0007,
+            "oos_p": 0.681861,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "full_config": {
+            "trades": 48,
+            "avg_r": -0.286,
+            "win_rate_pct": 18.8,
+            "total_return_pct": -13.22,
+            "sharpe": -1.6,
+            "full_p": 0.832188,
+            "full_pct": 12.5,
+            "full_pass": false,
+            "oos_trades": 14,
+            "oos_avg_r": -0.8104,
+            "oos_p": 1.0,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          }
+        },
+        "ETH|1h": {
+          "pb_only": {
+            "trades": 126,
+            "avg_r": -0.0213,
+            "win_rate_pct": 23.0,
+            "total_return_pct": -4.1,
+            "sharpe": -0.21,
+            "full_p": 0.207695,
+            "full_pct": 82.5,
+            "full_pass": false,
+            "oos_trades": 72,
+            "oos_avg_r": 0.0451,
+            "oos_p": 0.268963,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          },
+          "full_config": {
+            "trades": 131,
+            "avg_r": -0.0375,
+            "win_rate_pct": 24.4,
+            "total_return_pct": -6.3,
+            "sharpe": -0.37,
+            "full_p": 0.236077,
+            "full_pct": 74.5,
+            "full_pass": false,
+            "oos_trades": 87,
+            "oos_avg_r": 0.071,
+            "oos_p": 0.2139,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      }
+    },
+    {
+      "id": "exit-trr3.0",
+      "status": "rejected",
+      "summary": "退出结构候选 {'target_rr': 3.0}：部署配置(full)下无序列过闸门；单策略族有格过闸门（见 gate_evidence）",
+      "patch": {
+        "strategy": {
+          "target_rr": 3.0
+        }
+      },
+      "any_family_cell_pass": true,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ifvg": {
+          "BTC|15m": {
+            "trades": 42,
+            "avg_r": 0.2661,
+            "win_rate_pct": 31.0,
+            "total_return_pct": 11.11,
+            "sharpe": 2.7,
+            "full_p": 9e-05,
+            "full_pct": 100.0,
+            "full_pass": true,
+            "oos_trades": 20,
+            "oos_avg_r": 0.2258,
+            "oos_p": 0.003045,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 54,
+            "avg_r": 0.0476,
+            "win_rate_pct": 24.1,
+            "total_return_pct": 1.82,
+            "sharpe": 0.52,
+            "full_p": 0.087457,
+            "full_pct": 96.0,
+            "full_pass": false,
+            "oos_trades": 17,
+            "oos_avg_r": -0.2444,
+            "oos_p": 0.60123,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 23,
+            "avg_r": -0.7191,
+            "win_rate_pct": 8.7,
+            "total_return_pct": -15.41,
+            "sharpe": -3.49,
+            "full_p": 0.981386,
+            "full_pct": 5.0,
+            "full_pass": false,
+            "oos_trades": 17,
+            "oos_avg_r": -0.2295,
+            "oos_p": 0.454455,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "ETH|1h": {
+            "trades": 73,
+            "avg_r": -0.2223,
+            "win_rate_pct": 16.4,
+            "total_return_pct": -15.62,
+            "sharpe": -1.6,
+            "full_p": 0.565228,
+            "full_pct": 36.5,
+            "full_pass": false,
+            "oos_trades": 20,
+            "oos_avg_r": 0.3567,
+            "oos_p": 0.004336,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 145,
+          "avg_r": -0.0062,
+          "win_rate_pct": 24.8,
+          "total_return_pct": -2.45,
+          "sharpe": -0.14,
+          "full_p": 0.194951,
+          "full_pct": 81.0,
+          "full_pass": false,
+          "oos_trades": 56,
+          "oos_avg_r": 0.1919,
+          "oos_p": 0.033606,
+          "oos_pass": true,
+          "oos_quality_pass": true
+        },
+        "ETH|15m": {
+          "trades": 147,
+          "avg_r": -0.0667,
+          "win_rate_pct": 25.2,
+          "total_return_pct": -10.96,
+          "sharpe": -1.37,
+          "full_p": 0.293141,
+          "full_pct": 67.0,
+          "full_pass": false,
+          "oos_trades": 41,
+          "oos_avg_r": -0.277,
+          "oos_p": 0.822239,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 30,
+          "avg_r": -0.4769,
+          "win_rate_pct": 10.0,
+          "total_return_pct": -13.52,
+          "sharpe": -2.42,
+          "full_p": 0.933317,
+          "full_pct": 13.0,
+          "full_pass": false,
+          "oos_trades": 16,
+          "oos_avg_r": -0.7927,
+          "oos_p": 0.99991,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|1h": {
+          "trades": 46,
+          "avg_r": -0.2622,
+          "win_rate_pct": 15.2,
+          "total_return_pct": -11.69,
+          "sharpe": -1.59,
+          "full_p": 0.649661,
+          "full_pct": 29.0,
+          "full_pass": false,
+          "oos_trades": 64,
+          "oos_avg_r": 0.0386,
+          "oos_p": 0.189527,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        }
+      }
+    },
+    {
+      "id": "exit-trr3.5",
+      "status": "rejected",
+      "summary": "退出结构候选 {'target_rr': 3.5}：部署配置(full)下无序列过闸门；单策略族有格过闸门（见 gate_evidence）",
+      "patch": {
+        "strategy": {
+          "target_rr": 3.5
+        }
+      },
+      "any_family_cell_pass": true,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ifvg": {
+          "BTC|15m": {
+            "trades": 35,
+            "avg_r": 0.732,
+            "win_rate_pct": 37.1,
+            "total_return_pct": 28.25,
+            "sharpe": 5.72,
+            "full_p": 0.0,
+            "full_pct": 100.0,
+            "full_pass": true,
+            "oos_trades": 12,
+            "oos_avg_r": 1.5294,
+            "oos_p": 0.0,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 52,
+            "avg_r": -0.1653,
+            "win_rate_pct": 15.4,
+            "total_return_pct": -8.81,
+            "sharpe": -1.74,
+            "full_p": 0.237545,
+            "full_pct": 74.5,
+            "full_pass": false,
+            "oos_trades": 11,
+            "oos_avg_r": -0.0781,
+            "oos_p": 0.29959,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 32,
+            "avg_r": -0.4857,
+            "win_rate_pct": 9.4,
+            "total_return_pct": -14.66,
+            "sharpe": -2.31,
+            "full_p": 0.876122,
+            "full_pct": 11.0,
+            "full_pass": false,
+            "oos_trades": 15,
+            "oos_avg_r": -0.0217,
+            "oos_p": 0.150539,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "ETH|1h": {
+            "trades": 59,
+            "avg_r": -0.2616,
+            "win_rate_pct": 11.9,
+            "total_return_pct": -14.8,
+            "sharpe": -1.52,
+            "full_p": 0.524316,
+            "full_pct": 36.5,
+            "full_pass": false,
+            "oos_trades": 20,
+            "oos_avg_r": 0.3674,
+            "oos_p": 0.004034,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          }
+        },
+        "ote": {
+          "BTC|15m": {
+            "trades": 109,
+            "avg_r": 0.1139,
+            "win_rate_pct": 23.9,
+            "total_return_pct": 11.44,
+            "sharpe": 1.81,
+            "full_p": 0.108879,
+            "full_pct": 96.0,
+            "full_pass": false,
+            "oos_trades": 38,
+            "oos_avg_r": 0.3248,
+            "oos_p": 0.008977,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 108,
+            "avg_r": 0.0819,
+            "win_rate_pct": 26.9,
+            "total_return_pct": 7.18,
+            "sharpe": 1.18,
+            "full_p": 0.125828,
+            "full_pct": 93.5,
+            "full_pass": false,
+            "oos_trades": 33,
+            "oos_avg_r": -0.227,
+            "oos_p": 0.74028,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 31,
+            "avg_r": -0.5284,
+            "win_rate_pct": 6.5,
+            "total_return_pct": -15.33,
+            "sharpe": -2.62,
+            "full_p": 0.942679,
+            "full_pct": 11.0,
+            "full_pass": false,
+            "oos_trades": 30,
+            "oos_avg_r": 0.5144,
+            "oos_p": 0.008829,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 44,
+            "avg_r": -0.183,
+            "win_rate_pct": 13.6,
+            "total_return_pct": -8.22,
+            "sharpe": -0.91,
+            "full_p": 0.483821,
+            "full_pct": 38.5,
+            "full_pass": false,
+            "oos_trades": 40,
+            "oos_avg_r": 0.0698,
+            "oos_p": 0.193512,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 143,
+          "avg_r": 0.0374,
+          "win_rate_pct": 23.8,
+          "total_return_pct": 3.54,
+          "sharpe": 0.69,
+          "full_p": 0.169948,
+          "full_pct": 88.0,
+          "full_pass": false,
+          "oos_trades": 50,
+          "oos_avg_r": 0.251,
+          "oos_p": 0.02061,
+          "oos_pass": true,
+          "oos_quality_pass": true
+        },
+        "ETH|15m": {
+          "trades": 71,
+          "avg_r": -0.1887,
+          "win_rate_pct": 21.1,
+          "total_return_pct": -13.26,
+          "sharpe": -2.37,
+          "full_p": 0.473537,
+          "full_pct": 43.0,
+          "full_pass": false,
+          "oos_trades": 45,
+          "oos_avg_r": -0.1322,
+          "oos_p": 0.569479,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 31,
+          "avg_r": -0.4682,
+          "win_rate_pct": 9.7,
+          "total_return_pct": -13.73,
+          "sharpe": -2.35,
+          "full_p": 0.85979,
+          "full_pct": 18.0,
+          "full_pass": false,
+          "oos_trades": 17,
+          "oos_avg_r": -0.7564,
+          "oos_p": 0.999927,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|1h": {
+          "trades": 55,
+          "avg_r": -0.2159,
+          "win_rate_pct": 14.5,
+          "total_return_pct": -11.67,
+          "sharpe": -1.25,
+          "full_p": 0.52686,
+          "full_pct": 37.0,
+          "full_pass": false,
+          "oos_trades": 63,
+          "oos_avg_r": 0.0189,
+          "oos_p": 0.225761,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        }
+      }
+    },
+    {
+      "id": "exit-trr4.0",
+      "status": "rejected",
+      "summary": "退出结构候选 {'target_rr': 4.0}：部署配置(full)下无序列过闸门；单策略族有格过闸门（见 gate_evidence）",
+      "patch": {
+        "strategy": {
+          "target_rr": 4.0
+        }
+      },
+      "any_family_cell_pass": true,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ifvg": {
+          "BTC|15m": {
+            "trades": 41,
+            "avg_r": 0.3142,
+            "win_rate_pct": 26.8,
+            "total_return_pct": 12.85,
+            "sharpe": 2.73,
+            "full_p": 0.002135,
+            "full_pct": 100.0,
+            "full_pass": true,
+            "oos_trades": 20,
+            "oos_avg_r": 0.5159,
+            "oos_p": 4.3e-05,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 54,
+            "avg_r": 0.031,
+            "win_rate_pct": 18.5,
+            "total_return_pct": 0.75,
+            "sharpe": 0.3,
+            "full_p": 0.139415,
+            "full_pct": 89.5,
+            "full_pass": false,
+            "oos_trades": 17,
+            "oos_avg_r": -0.1864,
+            "oos_p": 0.386371,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 26,
+            "avg_r": -0.619,
+            "win_rate_pct": 7.7,
+            "total_return_pct": -15.09,
+            "sharpe": -2.96,
+            "full_p": 0.928657,
+            "full_pct": 9.5,
+            "full_pass": false,
+            "oos_trades": 17,
+            "oos_avg_r": -0.2859,
+            "oos_p": 0.607037,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "ETH|1h": {
+            "trades": 28,
+            "avg_r": -0.5927,
+            "win_rate_pct": 3.6,
+            "total_return_pct": -15.46,
+            "sharpe": -2.67,
+            "full_p": 0.943713,
+            "full_pct": 9.0,
+            "full_pass": false,
+            "oos_trades": 19,
+            "oos_avg_r": 0.126,
+            "oos_p": 0.037767,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          }
+        },
+        "ote": {
+          "BTC|15m": {
+            "trades": 107,
+            "avg_r": 0.105,
+            "win_rate_pct": 21.5,
+            "total_return_pct": 9.96,
+            "sharpe": 1.54,
+            "full_p": 0.135625,
+            "full_pct": 94.0,
+            "full_pass": false,
+            "oos_trades": 37,
+            "oos_avg_r": 0.2319,
+            "oos_p": 0.047834,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 107,
+            "avg_r": 0.0643,
+            "win_rate_pct": 24.3,
+            "total_return_pct": 4.91,
+            "sharpe": 0.86,
+            "full_p": 0.189866,
+            "full_pct": 85.0,
+            "full_pass": false,
+            "oos_trades": 32,
+            "oos_avg_r": -0.2958,
+            "oos_p": 0.825108,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 31,
+            "avg_r": -0.4974,
+            "win_rate_pct": 6.5,
+            "total_return_pct": -14.54,
+            "sharpe": -2.39,
+            "full_p": 0.872148,
+            "full_pct": 16.0,
+            "full_pass": false,
+            "oos_trades": 30,
+            "oos_avg_r": 0.6459,
+            "oos_p": 0.001694,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 45,
+            "avg_r": -0.1513,
+            "win_rate_pct": 13.3,
+            "total_return_pct": -7.16,
+            "sharpe": -0.76,
+            "full_p": 0.3843,
+            "full_pct": 51.0,
+            "full_pass": false,
+            "oos_trades": 40,
+            "oos_avg_r": 0.0572,
+            "oos_p": 0.282722,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 142,
+          "avg_r": 0.07,
+          "win_rate_pct": 23.2,
+          "total_return_pct": 8.28,
+          "sharpe": 1.26,
+          "full_p": 0.18512,
+          "full_pct": 85.5,
+          "full_pass": false,
+          "oos_trades": 53,
+          "oos_avg_r": 0.2494,
+          "oos_p": 0.031265,
+          "oos_pass": true,
+          "oos_quality_pass": true
+        },
+        "ETH|15m": {
+          "trades": 76,
+          "avg_r": -0.1482,
+          "win_rate_pct": 21.1,
+          "total_return_pct": -11.53,
+          "sharpe": -1.88,
+          "full_p": 0.433008,
+          "full_pct": 45.5,
+          "full_pass": false,
+          "oos_trades": 40,
+          "oos_avg_r": -0.2544,
+          "oos_p": 0.802086,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 51,
+          "avg_r": -0.3243,
+          "win_rate_pct": 11.8,
+          "total_return_pct": -15.66,
+          "sharpe": -1.87,
+          "full_p": 0.654495,
+          "full_pct": 30.0,
+          "full_pass": false,
+          "oos_trades": 16,
+          "oos_avg_r": -0.7927,
+          "oos_p": 0.999978,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|1h": {
+          "trades": 57,
+          "avg_r": -0.2031,
+          "win_rate_pct": 14.0,
+          "total_return_pct": -11.5,
+          "sharpe": -1.2,
+          "full_p": 0.423022,
+          "full_pct": 45.5,
+          "full_pass": false,
+          "oos_trades": 48,
+          "oos_avg_r": -0.082,
+          "oos_p": 0.45456,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        }
+      }
+    },
+    {
+      "id": "exit-hold192",
+      "status": "rejected",
+      "summary": "退出结构候选 {'max_hold_bars': 192}：部署配置(full)下无序列过闸门；单策略族也无格过闸门",
+      "patch": {
+        "strategy": {
+          "max_hold_bars": 192
+        }
+      },
+      "any_family_cell_pass": false,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ote": {
+          "BTC|15m": {
+            "trades": 109,
+            "avg_r": 0.0953,
+            "win_rate_pct": 26.6,
+            "total_return_pct": 9.72,
+            "sharpe": 1.66,
+            "full_p": 0.077346,
+            "full_pct": 99.0,
+            "full_pass": false,
+            "oos_trades": 40,
+            "oos_avg_r": 0.2392,
+            "oos_p": 0.009655,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 111,
+            "avg_r": 0.0783,
+            "win_rate_pct": 30.6,
+            "total_return_pct": 7.28,
+            "sharpe": 1.3,
+            "full_p": 0.08071,
+            "full_pct": 97.5,
+            "full_pass": false,
+            "oos_trades": 33,
+            "oos_avg_r": -0.1505,
+            "oos_p": 0.600175,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 33,
+            "avg_r": -0.4884,
+            "win_rate_pct": 9.1,
+            "total_return_pct": -15.08,
+            "sharpe": -2.66,
+            "full_p": 0.960517,
+            "full_pct": 6.5,
+            "full_pass": false,
+            "oos_trades": 29,
+            "oos_avg_r": 0.3486,
+            "oos_p": 0.045231,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 39,
+            "avg_r": -0.2838,
+            "win_rate_pct": 15.4,
+            "total_return_pct": -10.8,
+            "sharpe": -1.62,
+            "full_p": 0.723159,
+            "full_pct": 19.5,
+            "full_pass": false,
+            "oos_trades": 38,
+            "oos_avg_r": 0.0899,
+            "oos_p": 0.136993,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 146,
+          "avg_r": 0.0159,
+          "win_rate_pct": 26.0,
+          "total_return_pct": 0.81,
+          "sharpe": 0.32,
+          "full_p": 0.149938,
+          "full_pct": 87.5,
+          "full_pass": false,
+          "oos_trades": 55,
+          "oos_avg_r": 0.0915,
+          "oos_p": 0.054091,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        },
+        "ETH|15m": {
+          "trades": 146,
+          "avg_r": 0.0184,
+          "win_rate_pct": 26.7,
+          "total_return_pct": 0.87,
+          "sharpe": 0.33,
+          "full_p": 0.148307,
+          "full_pct": 90.0,
+          "full_pass": false,
+          "oos_trades": 41,
+          "oos_avg_r": -0.1592,
+          "oos_p": 0.617923,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 58,
+          "avg_r": -0.2866,
+          "win_rate_pct": 17.2,
+          "total_return_pct": -15.75,
+          "sharpe": -1.99,
+          "full_p": 0.757939,
+          "full_pct": 23.0,
+          "full_pass": false,
+          "oos_trades": 49,
+          "oos_avg_r": 0.1075,
+          "oos_p": 0.248482,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        },
+        "ETH|1h": {
+          "trades": 44,
+          "avg_r": -0.3148,
+          "win_rate_pct": 11.4,
+          "total_return_pct": -13.23,
+          "sharpe": -1.93,
+          "full_p": 0.743525,
+          "full_pct": 18.5,
+          "full_pass": false,
+          "oos_trades": 55,
+          "oos_avg_r": 0.0212,
+          "oos_p": 0.199608,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        }
+      }
+    },
+    {
+      "id": "exit-hold384",
+      "status": "rejected",
+      "summary": "退出结构候选 {'max_hold_bars': 384}：部署配置(full)下无序列过闸门；单策略族也无格过闸门",
+      "patch": {
+        "strategy": {
+          "max_hold_bars": 384
+        }
+      },
+      "any_family_cell_pass": false,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ote": {
+          "BTC|15m": {
+            "trades": 108,
+            "avg_r": 0.1204,
+            "win_rate_pct": 26.9,
+            "total_return_pct": 12.53,
+            "sharpe": 2.04,
+            "full_p": 0.073154,
+            "full_pct": 99.5,
+            "full_pass": false,
+            "oos_trades": 39,
+            "oos_avg_r": 0.1846,
+            "oos_p": 0.020915,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 111,
+            "avg_r": 0.0797,
+            "win_rate_pct": 30.6,
+            "total_return_pct": 7.43,
+            "sharpe": 1.31,
+            "full_p": 0.089266,
+            "full_pct": 97.5,
+            "full_pass": false,
+            "oos_trades": 33,
+            "oos_avg_r": -0.1461,
+            "oos_p": 0.591885,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 33,
+            "avg_r": -0.4884,
+            "win_rate_pct": 9.1,
+            "total_return_pct": -15.08,
+            "sharpe": -2.66,
+            "full_p": 0.960361,
+            "full_pct": 6.5,
+            "full_pass": false,
+            "oos_trades": 29,
+            "oos_avg_r": 0.3227,
+            "oos_p": 0.058165,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 39,
+            "avg_r": -0.2838,
+            "win_rate_pct": 15.4,
+            "total_return_pct": -10.8,
+            "sharpe": -1.62,
+            "full_p": 0.724464,
+            "full_pct": 19.5,
+            "full_pass": false,
+            "oos_trades": 38,
+            "oos_avg_r": 0.0899,
+            "oos_p": 0.12373,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 141,
+          "avg_r": 0.0223,
+          "win_rate_pct": 25.5,
+          "total_return_pct": 1.77,
+          "sharpe": 0.45,
+          "full_p": 0.143944,
+          "full_pct": 90.0,
+          "full_pass": false,
+          "oos_trades": 52,
+          "oos_avg_r": -0.0108,
+          "oos_p": 0.154524,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|15m": {
+          "trades": 140,
+          "avg_r": 0.0049,
+          "win_rate_pct": 26.4,
+          "total_return_pct": -1.12,
+          "sharpe": 0.05,
+          "full_p": 0.204279,
+          "full_pct": 83.0,
+          "full_pass": false,
+          "oos_trades": 40,
+          "oos_avg_r": -0.1819,
+          "oos_p": 0.660594,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 58,
+          "avg_r": -0.2866,
+          "win_rate_pct": 17.2,
+          "total_return_pct": -15.75,
+          "sharpe": -1.99,
+          "full_p": 0.758468,
+          "full_pct": 23.0,
+          "full_pass": false,
+          "oos_trades": 49,
+          "oos_avg_r": 0.0922,
+          "oos_p": 0.275096,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        },
+        "ETH|1h": {
+          "trades": 44,
+          "avg_r": -0.3148,
+          "win_rate_pct": 11.4,
+          "total_return_pct": -13.23,
+          "sharpe": -1.93,
+          "full_p": 0.744802,
+          "full_pct": 18.5,
+          "full_pass": false,
+          "oos_trades": 55,
+          "oos_avg_r": 0.0212,
+          "oos_p": 0.194898,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        }
+      }
+    },
+    {
+      "id": "exit-be1.5",
+      "status": "rejected",
+      "summary": "退出结构候选 {'break_even_after_r': 1.5}：部署配置(full)下无序列过闸门；单策略族也无格过闸门",
+      "patch": {
+        "strategy": {
+          "break_even_after_r": 1.5
+        }
+      },
+      "any_family_cell_pass": false,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ote": {
+          "BTC|15m": {
+            "trades": 107,
+            "avg_r": 0.0036,
+            "win_rate_pct": 30.8,
+            "total_return_pct": -1.0,
+            "sharpe": 0.05,
+            "full_p": 0.187513,
+            "full_pct": 85.0,
+            "full_pass": false,
+            "oos_trades": 39,
+            "oos_avg_r": 0.0738,
+            "oos_p": 0.087707,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          },
+          "ETH|15m": {
+            "trades": 108,
+            "avg_r": 0.0042,
+            "win_rate_pct": 32.4,
+            "total_return_pct": -1.05,
+            "sharpe": 0.03,
+            "full_p": 0.192218,
+            "full_pct": 84.5,
+            "full_pass": false,
+            "oos_trades": 32,
+            "oos_avg_r": -0.1688,
+            "oos_p": 0.603665,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 21,
+            "avg_r": -0.7012,
+            "win_rate_pct": 4.8,
+            "total_return_pct": -13.81,
+            "sharpe": -2.38,
+            "full_p": 0.992321,
+            "full_pct": 3.0,
+            "full_pass": false,
+            "oos_trades": 28,
+            "oos_avg_r": 0.4686,
+            "oos_p": 0.011063,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 58,
+            "avg_r": -0.1292,
+            "win_rate_pct": 25.9,
+            "total_return_pct": -7.89,
+            "sharpe": -0.73,
+            "full_p": 0.369578,
+            "full_pct": 52.0,
+            "full_pass": false,
+            "oos_trades": 39,
+            "oos_avg_r": -0.0663,
+            "oos_p": 0.261845,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 142,
+          "avg_r": -0.0545,
+          "win_rate_pct": 31.0,
+          "total_return_pct": -9.09,
+          "sharpe": -1.07,
+          "full_p": 0.260737,
+          "full_pct": 72.0,
+          "full_pass": false,
+          "oos_trades": 52,
+          "oos_avg_r": 0.0226,
+          "oos_p": 0.154002,
+          "oos_pass": false,
+          "oos_quality_pass": true
+        },
+        "ETH|15m": {
+          "trades": 68,
+          "avg_r": -0.2051,
+          "win_rate_pct": 27.9,
+          "total_return_pct": -13.66,
+          "sharpe": -2.76,
+          "full_p": 0.588688,
+          "full_pct": 27.5,
+          "full_pass": false,
+          "oos_trades": 44,
+          "oos_avg_r": -0.1889,
+          "oos_p": 0.60156,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 35,
+          "avg_r": -0.4759,
+          "win_rate_pct": 17.1,
+          "total_return_pct": -15.6,
+          "sharpe": -2.27,
+          "full_p": 0.923495,
+          "full_pct": 8.5,
+          "full_pass": false,
+          "oos_trades": 16,
+          "oos_avg_r": -0.7185,
+          "oos_p": 0.999893,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|1h": {
+          "trades": 45,
+          "avg_r": -0.3182,
+          "win_rate_pct": 22.2,
+          "total_return_pct": -13.69,
+          "sharpe": -1.79,
+          "full_p": 0.715372,
+          "full_pct": 24.5,
+          "full_pass": false,
+          "oos_trades": 60,
+          "oos_avg_r": -0.0489,
+          "oos_p": 0.237598,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        }
+      }
+    },
+    {
+      "id": "exit-be2.0",
+      "status": "rejected",
+      "summary": "退出结构候选 {'break_even_after_r': 2.0}：部署配置(full)下无序列过闸门；单策略族也无格过闸门",
+      "patch": {
+        "strategy": {
+          "break_even_after_r": 2.0
+        }
+      },
+      "any_family_cell_pass": false,
+      "any_full_config_pass": false,
+      "gate_evidence_family_lev3": {
+        "ote": {
+          "BTC|15m": {
+            "trades": 106,
+            "avg_r": 0.0001,
+            "win_rate_pct": 34.0,
+            "total_return_pct": -1.47,
+            "sharpe": -0.01,
+            "full_p": 0.230095,
+            "full_pct": 80.0,
+            "full_pass": false,
+            "oos_trades": 39,
+            "oos_avg_r": -0.0287,
+            "oos_p": 0.239774,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "ETH|15m": {
+            "trades": 107,
+            "avg_r": -0.0071,
+            "win_rate_pct": 34.6,
+            "total_return_pct": -2.33,
+            "sharpe": -0.16,
+            "full_p": 0.23147,
+            "full_pct": 84.0,
+            "full_pass": false,
+            "oos_trades": 31,
+            "oos_avg_r": -0.1875,
+            "oos_p": 0.572861,
+            "oos_pass": false,
+            "oos_quality_pass": false
+          },
+          "BTC|1h": {
+            "trades": 21,
+            "avg_r": -0.7104,
+            "win_rate_pct": 14.3,
+            "total_return_pct": -14.04,
+            "sharpe": -2.34,
+            "full_p": 0.989135,
+            "full_pct": 4.0,
+            "full_pass": false,
+            "oos_trades": 28,
+            "oos_avg_r": 0.5563,
+            "oos_p": 0.001021,
+            "oos_pass": true,
+            "oos_quality_pass": true
+          },
+          "ETH|1h": {
+            "trades": 57,
+            "avg_r": -0.1221,
+            "win_rate_pct": 28.1,
+            "total_return_pct": -7.5,
+            "sharpe": -0.66,
+            "full_p": 0.39239,
+            "full_pct": 51.5,
+            "full_pass": false,
+            "oos_trades": 37,
+            "oos_avg_r": 0.0614,
+            "oos_p": 0.160452,
+            "oos_pass": false,
+            "oos_quality_pass": true
+          }
+        }
+      },
+      "gate_evidence_full_lev3": {
+        "BTC|15m": {
+          "trades": 140,
+          "avg_r": -0.0131,
+          "win_rate_pct": 34.3,
+          "total_return_pct": -3.69,
+          "sharpe": -0.26,
+          "full_p": 0.221638,
+          "full_pct": 79.0,
+          "full_pass": false,
+          "oos_trades": 51,
+          "oos_avg_r": -0.0208,
+          "oos_p": 0.220156,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|15m": {
+          "trades": 43,
+          "avg_r": -0.2732,
+          "win_rate_pct": 30.2,
+          "total_return_pct": -11.59,
+          "sharpe": -2.85,
+          "full_p": 0.757079,
+          "full_pct": 20.0,
+          "full_pass": false,
+          "oos_trades": 42,
+          "oos_avg_r": -0.1847,
+          "oos_p": 0.526386,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "BTC|1h": {
+          "trades": 24,
+          "avg_r": -0.738,
+          "win_rate_pct": 12.5,
+          "total_return_pct": -16.41,
+          "sharpe": -2.94,
+          "full_p": 0.995276,
+          "full_pct": 2.5,
+          "full_pass": false,
+          "oos_trades": 18,
+          "oos_avg_r": -0.6181,
+          "oos_p": 0.993838,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        },
+        "ETH|1h": {
+          "trades": 46,
+          "avg_r": -0.2682,
+          "win_rate_pct": 23.9,
+          "total_return_pct": -12.03,
+          "sharpe": -1.44,
+          "full_p": 0.654974,
+          "full_pct": 25.0,
+          "full_pass": false,
+          "oos_trades": 57,
+          "oos_avg_r": -0.023,
+          "oos_p": 0.185537,
+          "oos_pass": false,
+          "oos_quality_pass": false
+        }
+      }
+    }
+  ]
+}

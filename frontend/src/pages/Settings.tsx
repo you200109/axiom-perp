@@ -105,7 +105,28 @@ function validateSettings(draft: AppSettings): string[] {
   if (!trading.symbols.includes(trading.default_symbol)) errors.push('默认标的必须包含在交易标的列表中');
   if (!['5m', '15m', '1h', '4h'].includes(trading.timeframe)) errors.push('默认周期不在支持范围内');
   range(trading.risk_per_trade_pct, 0.01, 100, '单笔风险比例');
-  range(trading.max_leverage, 1, 125, '最大杠杆');
+  range(trading.max_leverage, 10, 100, '最大杠杆');
+  range(trading.leverage_min, 10, 100, '最小杠杆档位');
+  range(trading.leverage_max, 10, 100, '最大杠杆档位');
+  if (
+    Number.isFinite(trading.leverage_min)
+    && Number.isFinite(trading.leverage_max)
+    && trading.leverage_min > trading.leverage_max
+  ) {
+    errors.push('最小杠杆档位不能大于最大杠杆档位');
+  }
+  if (
+    Number.isFinite(trading.max_leverage)
+    && Number.isFinite(trading.leverage_min)
+    && Number.isFinite(trading.leverage_max)
+    && trading.leverage_min <= trading.leverage_max
+    && (trading.max_leverage < trading.leverage_min || trading.max_leverage > trading.leverage_max)
+  ) {
+    errors.push('最大杠杆必须在最小杠杆档位与最大杠杆档位之间');
+  }
+  if (!['cross', 'isolated'].includes(trading.margin_mode)) {
+    errors.push('保证金模式只支持全仓（cross）或逐仓（isolated）');
+  }
   range(trading.max_drawdown_pct, 1, 90, '最大回撤上限');
   range(trading.daily_loss_limit_pct, 0.5, 20, '单日亏损上限');
   range(trading.max_open_positions, 1, 20, '最大同时持仓', true);
@@ -124,10 +145,11 @@ function validateSettings(draft: AppSettings): string[] {
   ) {
     errors.push('黄金回撤区起点必须小于终点');
   }
+  range(strategy.trailing_stop_atr, 0, 20, 'ATR 移动止盈倍数');
 
   if (!['paper', 'live'].includes(execution.mode)) errors.push('执行模式只能是模拟交易或实盘交易');
-  if (!['gate', 'binanceusdm', 'bybit'].includes(execution.exchange)) {
-    errors.push('目标交易所只支持 Gate.io、Binance USDⓈ-M 或 Bybit');
+  if (!['okx', 'gate', 'binanceusdm', 'bybit'].includes(execution.exchange)) {
+    errors.push('目标交易所只支持欧易 OKX、Gate.io、Binance USDⓈ-M 或 Bybit');
   }
   if (finite(execution.starting_equity, '模拟初始权益') && execution.starting_equity <= 0) {
     errors.push('模拟初始权益必须大于 0');
@@ -136,7 +158,7 @@ function validateSettings(draft: AppSettings): string[] {
   range(execution.slippage_bps, 0, 200, '滑点（单边）');
   range(execution.funding_rate_bps, -100, 100, '资金费率（每周期）');
 
-  if (!['auto', 'gate', 'binance', 'bybit', 'synthetic'].includes(data.provider)) {
+  if (!['auto', 'okx', 'gate', 'binance', 'bybit', 'synthetic'].includes(data.provider)) {
     errors.push('首选数据提供方不在支持范围内');
   }
   return errors;
@@ -323,14 +345,45 @@ export function Settings({ onSaved }: SettingsProps) {
               hint="按止损距离与账户权益计算仓位。"
             />
             <NumberInput
-              label="最大杠杆"
+              label="最大杠杆（风险上限）"
               value={draft.trading.max_leverage}
               onChange={(value) => mutateTrading('max_leverage', value)}
-              min={1}
-              max={125}
+              min={10}
+              max={100}
+              step={1}
+              suffix="x"
+              hint="名义价值 ≤ 权益 × 该值，等价于止损距离 ≥ 单笔风险 ÷ 该值。"
+            />
+            <NumberInput
+              label="最小杠杆档位"
+              value={draft.trading.leverage_min}
+              onChange={(value) => mutateTrading('leverage_min', value)}
+              min={10}
+              max={100}
               step={1}
               suffix="x"
             />
+            <NumberInput
+              label="最大杠杆档位"
+              value={draft.trading.leverage_max}
+              onChange={(value) => mutateTrading('leverage_max', value)}
+              min={10}
+              max={100}
+              step={1}
+              suffix="x"
+              hint="允许使用的杠杆区间为 10x–100x。"
+            />
+            <label className="form-field">
+              <span>保证金模式</span>
+              <select
+                value={draft.trading.margin_mode}
+                onChange={(event) => mutateTrading('margin_mode', event.target.value)}
+              >
+                <option value="cross">全仓（cross）</option>
+                <option value="isolated">逐仓（isolated）</option>
+              </select>
+              <small>全仓时整个账户权益共同承担强平风险。</small>
+            </label>
             <NumberInput
               label="最大回撤上限"
               value={draft.trading.max_drawdown_pct}
@@ -446,6 +499,16 @@ export function Settings({ onSaved }: SettingsProps) {
               </div>
               <small>标准黄金回撤区为 0.618 – 0.790 的结构回撤。</small>
             </div>
+            <NumberInput
+              label="ATR 移动止盈止损倍数"
+              value={draft.strategy.trailing_stop_atr}
+              onChange={(value) => mutateStrategy('trailing_stop_atr', value)}
+              min={0}
+              max={20}
+              step={0.1}
+              suffix="ATR"
+              hint=">0 时用入场 K 线 ATR × 倍数从最优价回撤追踪止损；0 关闭。默认 3.0。"
+            />
           </div>
         </Card>
 
@@ -473,6 +536,7 @@ export function Settings({ onSaved }: SettingsProps) {
                 value={draft.execution.exchange}
                 onChange={(event) => mutateExecution('exchange', event.target.value)}
               >
+                <option value="okx">欧易 OKX 永续（SWAP）</option>
                 <option value="gate">Gate.io 永续</option>
                 <option value="binanceusdm">Binance USDⓈ-M</option>
                 <option value="bybit">Bybit 线性永续</option>
@@ -540,6 +604,7 @@ export function Settings({ onSaved }: SettingsProps) {
                 onChange={(event) => mutateData('provider', event.target.value)}
               >
                 <option value="auto">自动（按可用性探测）</option>
+                <option value="okx">欧易 OKX 公共永续（SWAP）</option>
                 <option value="gate">Gate.io 公共永续</option>
                 <option value="binance">Binance 公共永续</option>
                 <option value="bybit">Bybit 公共永续</option>
