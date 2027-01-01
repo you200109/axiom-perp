@@ -136,6 +136,7 @@ def _empty_result(**frames) -> LibraryResult:
         liquidity=frames.get("liquidity", frame(["Liquidity", "Level", "End", "Swept"])),
     )
 
+
 def test_library_fvgs_treat_zero_as_unmitigated():
     fvg = pd.DataFrame(
         {
