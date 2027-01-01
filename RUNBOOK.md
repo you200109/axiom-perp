@@ -151,7 +151,7 @@ curl http://127.0.0.1:8000/api/live/diagnostics
 4. 通过界面或 API 打开持久化设置：
 
    ```powershell
-   curl -X PUT http://127.0.0.1:8000/api/settings -H "Content-Type: application/json" -d "{\\"execution\\":{\\"live_trading_enabled\\":true}}"
+   curl -X PUT http://127.0.0.1:8000/api/settings -H "Content-Type: application/json" -d "{\"execution\":{\"live_trading_enabled\":true}}"
    ```
 
    或 `axiom settings set --set execution.live_trading_enabled=true`；
