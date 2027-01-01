@@ -310,4 +310,3 @@ class Storage:
         rows = self.list_live_heartbeats(limit=1)
         return rows[0] if rows else None
 
-
