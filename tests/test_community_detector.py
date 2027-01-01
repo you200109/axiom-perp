@@ -567,11 +567,13 @@ def test_community_backtest_engine_matches_shared_engine_with_same_signals(candl
 
     from axiom_perp.analysis.community_backtest import _SignalShim
 
-    engine_module.SMCEngine = lambda strategy: _SignalShim(signals)
-    try:
-        baseline = BacktestEngine().run(candles, request)
-    finally:
-        engine_module.SMCEngine = community_bt._shared_engine.SMCEngine
+    # NOTE: this test used to patch ``engine_module.SMCEngine`` without
+    # monkeypatch and "restore" it from ``community_bt._shared_engine.SMCEngine``
+    # -- which is the *same module object*, i.e. it restored the lambda it had
+    # just installed and leaked it into every later test in the process.  Use
+    # monkeypatch so the original class is put back after this test.
+    monkeypatch.setattr(engine_module, "SMCEngine", lambda strategy: _SignalShim(signals))
+    baseline = BacktestEngine().run(candles, request)
 
     community = CommunityBacktestEngine().run(candles, request)
     assert baseline.metrics == community.metrics

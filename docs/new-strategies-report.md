@@ -231,3 +231,20 @@
 - `docs/new-strategies-report.md` — 本报告
 - `var/new_strategies/results.json` — 48 格完整闸门数字（含 OOS）
 - `var/new_strategies/*.csv` — 行情与资金费率缓存
+
+## 10. 注册后端到端复核（2027-01-01，注册线程追加）
+
+§7 的钩子已按提案写入 `src/axiom_perp/analysis/engine.py`（`SMCEngine.run` 末尾，延迟导入，仅在 `enabled_strategies` 含新族名时生效）；`config.py` 的 `StrategyConfig` 默认 `enabled_strategies` 仍为 `["pb","ifvg","smc","ote"]`，不改 `config/settings.json`。本节复核注册后在用户口径下经正式路径（`SMCEngine` + `BacktestEngine`，**不再 monkeypatch**）跑出的结果。
+
+- 数据：`MarketDataService(load_settings())` → `ResilientProvider`（`execution.exchange=okx`）→ `source=okx`，每序列 6000 根已收盘 K 线（BTC 15m：2026-10-30 11:10 → 2026-12-31 23:35 UTC；ETH 1h：2026-04-25 23:00 → 2026-12-31 22:20 UTC，与 `docs/okx-strategy-validation.md` §1 同窗）。
+- 口径：`load_settings()` 磁盘值（`margin_mode=cross`、`max_leverage=100`、`leverage_min=10`、`leverage_max=100`、`trailing_stop_atr=3.0`、`min_confidence=70`、`min_rr=2.0`、`swing_length=4`、`risk_per_trade_pct=1`、`max_open_positions=2`、fee 4 bps / slippage 1.5 bps / funding 0.01 bps、日亏 3%、最大回撤 15%），`enabled_strategies=["orb_break"]`（仅内存，未写盘）。
+- 结果（产物 `var/e2e_orb_okx.json`）：
+
+| 序列 | source | 信号 | 成交 | avg_r | 胜率% | 收益% | Sharpe | 最大回撤% |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| orb_break | BTC 15m | okx | 43 | 43 | +0.0215 | 30.2 | +0.86 | 0.56 | 2.55 |
+| orb_break | ETH 1h | okx | 112 | 108 | +0.0780 | 39.8 | +8.11 | 0.92 | 13.37 |
+
+- 与 `docs/okx-strategy-validation.md` 的 OKX 闸门格（BTC 15m 43 笔 +0.0215、ETH 1h 108 笔 +0.0786）信号数与 avg_r 一致，说明正式路径与验证脚本等效。**注意**：此处只跑了单次回测，未重跑随机对照，因此 avg_r 同号不等于再次过闸；「过闸 + 跨所复现」结论仍以 §4 与 OKX 报告为准（BTC 15m 双所全过；ETH 1h 两所全样本过、OOS 1/2 过，为候选）。高杠杆（100x）下每笔风险仍由 1% 风险预算 ÷ 止损距离决定，100x 只是名义上限，ETH 1h 的 13.4% 回撤已接近 15% 熔断。
+- 测试：`tests/test_new_strategies.py` 新增 5 项（默认族不变、`orb_break` 名字被接受、`SMCEngine` 注册后信号与 `NewStrategyEngine` 一致、默认配置不触发新族钩子、新旧混跑、`BacktestEngine` 不 monkeypatch 直接出 `orb_break` 成交），共 39 项通过；全量 697 项通过。
+- 测试隔离修复：`tests/test_community_detector.py::test_community_backtest_engine_matches_shared_engine_with_same_signals` 原先直接给 `backtest.engine.SMCEngine` 赋一个 lambda，再用 `community_bt._shared_engine.SMCEngine`（同一个模块对象）"恢复"，等于把 lambda 泄漏到同进程后续所有测试；以前没暴露是因为后面没有测试调用 `SMCEngine`。注册后 `SMCEngine` 被真正调用，导致全量跑时本文件的新增回测测试偶发 0 成交（单独跑通过）。改为 `monkeypatch.setattr`，未改被测代码。

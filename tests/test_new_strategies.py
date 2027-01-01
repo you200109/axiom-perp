@@ -533,6 +533,65 @@ def test_adapter_ignores_legacy_names_in_enabled():
     assert adapter.config.enabled == ("sweep_rev",)
 
 
+# ------------------------------------------------------------------ registered SMCEngine path
+def test_strategy_config_accepts_orb_break_and_keeps_default_unchanged():
+    assert StrategyConfig().enabled_strategies == ["pb", "ifvg", "smc", "ote"]
+    cfg = StrategyConfig(enabled_strategies=["orb_break"])
+    assert cfg.enabled_strategies == ["orb_break"]
+
+
+def test_smce_engine_registers_orb_break(candles_1500):
+    from axiom_perp.analysis.engine import SMCEngine
+
+    cfg = StrategyConfig(min_confidence=70.0, min_rr=2.0, enabled_strategies=["orb_break"])
+    analysis = SMCEngine(cfg).run(candles_1500, "BTC/USDT:USDT", "15m")
+    direct = NewStrategyEngine(NewStrategyConfig.from_strategy_config(cfg)).run(
+        candles_1500, "BTC/USDT:USDT", "15m"
+    )
+    assert analysis.signals, "orb_break should fire on the synthetic 15m series"
+    assert all(signal.strategy == "orb_break" for signal in analysis.signals)
+    assert [s.id for s in analysis.signals] == [s.id for s in direct.signals]
+    assert analysis.stats["new_families"] == {"orb_break": len(direct.signals)}
+
+
+def test_smce_engine_default_config_has_no_new_family_hook(candles_1500):
+    from axiom_perp.analysis.engine import SMCEngine
+
+    analysis = SMCEngine(StrategyConfig(min_confidence=70.0, min_rr=2.0)).run(candles_1500)
+    assert "new_families" not in analysis.stats
+    assert all(signal.strategy in {"pb", "ifvg", "smc", "ote"} for signal in analysis.signals)
+
+
+def test_smce_engine_mixed_legacy_and_orb_break(candles_1500):
+    from axiom_perp.analysis.engine import SMCEngine
+
+    cfg = StrategyConfig(min_confidence=70.0, min_rr=2.0, enabled_strategies=["ifvg", "orb_break"])
+    analysis = SMCEngine(cfg).run(candles_1500, "BTC/USDT:USDT", "15m")
+    families = {signal.strategy for signal in analysis.signals}
+    assert "orb_break" in families
+    assert families <= {"ifvg", "pb", "smc", "ote", "orb_break"}
+    assert [s.index for s in analysis.signals] == sorted(s.index for s in analysis.signals)
+
+
+def test_backtest_engine_uses_registered_orb_break_without_monkeypatch(candles_1500):
+    from axiom_perp.backtest.engine import BacktestEngine, BacktestRequest
+
+    request = BacktestRequest(
+        symbol="BTC/USDT:USDT",
+        timeframe="15m",
+        limit=len(candles_1500),
+        max_leverage=100.0,
+        max_open_positions=2,
+        min_confidence=70.0,
+        min_rr=2.0,
+        enabled_strategies=["orb_break"],
+    )
+    result = BacktestEngine().run(candles_1500, request, data_source="synthetic")
+    assert result.signals_generated > 0
+    assert result.metrics["trades"] > 0
+    assert all(trade["strategy"] == "orb_break" for trade in result.trades)
+
+
 def test_validation_format_table_marks_pass_and_fail():
     script = _load_validation_script()
     row = {
