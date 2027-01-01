@@ -151,7 +151,7 @@ curl http://127.0.0.1:8000/api/live/diagnostics
 4. 通过界面或 API 打开持久化设置：
 
    ```powershell
-   curl -X PUT http://127.0.0.1:8000/api/settings -H "Content-Type: application/json" -d "{\"execution\":{\"live_trading_enabled\":true}}"
+   curl -X PUT http://127.0.0.1:8000/api/settings -H "Content-Type: application/json" -d "{\\"execution\\":{\\"live_trading_enabled\\":true}}"
    ```
 
    或 `axiom settings set --set execution.live_trading_enabled=true`；
@@ -228,7 +228,7 @@ curl "http://127.0.0.1:8000/api/live/heartbeats?limit=50"
 | OKX 下单量被拒 | 数量单位是「张」，1 张 = `contractSize`（BTC-USDT-SWAP 为 0.01 BTC） | 按张数下单；见检查单第 5 项 |
 | 币安/OKX 报 reduceOnly / 保证金模式相关 | 账户模式（单向/双向持仓、全仓/逐仓）不一致 | 在交易所统一为 `trading.margin_mode` 对应模式 |
 | OKX 拒绝 `reduceOnly`（如 51000 / 双向持仓报错）或本地返回「OKX 双向持仓（long_short）账户不支持 reduceOnly…」 | OKX 的 `reduceOnly` 只对 **net（单向持仓）** 的 SWAP 生效；`long_short` 双向持仓必须带 `posSide` | OKX 网页 → 交易设置 → 持仓模式 → 切「单向持仓（net）」，重启后看 `GET /api/live/diagnostics` 的 `okx.position_mode` 显示 `net（单向持仓）`；本程序在 long_short 下会**本地拒绝**平仓/保护单（不发请求），开仓单只 WARNING（可能被 51000 拒） |
-| OKX 条件单/止盈止损单（algo）撤不掉或查不到 | ccxt 的 `fetch_order` 查 algo 单要 `{\"trigger\": True}`（按 `algoClOrdId`）；`fetch_open_orders` 列 conditional/oco 挂单必须显式 `{\"ordType\": \"conditional\"｜\"oco\"}`（只给 `trigger=True` 只列 trigger 类） | 已实现：`_reconcile_by_client_id` 按 `clientOrderId` → `trigger+clientOrderId` → `fetch_open_orders`（trigger / 无参 / conditional / oco 四级）查找；急停 `cancel-all` 会逐批撤普通单与算法单 |
+| OKX 条件单/止盈止损单（algo）撤不掉或查不到 | ccxt 的 `fetch_order` 查 algo 单要 `{"trigger": True}`（按 `algoClOrdId`）；`fetch_open_orders` 列 conditional/oco 挂单必须显式 `{"ordType": "conditional"｜"oco"}`（只给 `trigger=True` 只列 trigger 类） | 已实现：`_reconcile_by_client_id` 按 `clientOrderId` → `trigger+clientOrderId` → `fetch_open_orders`（trigger / 无参 / conditional / oco 四级）查找；急停 `cancel-all` 会逐批撤普通单与算法单 |
 | 进程异常退出后挂单仍在 | OKX 无「死手开关」 | 在 OKX 网页/APP 手动撤单；可选 `exchange.cancel_all_orders_after`（ccxt 支持，**本实现未自动设置**，属建议项） |
 | `www.okx.com` 超时 / DNS 污染（本机实测超时） | 本机到 OKX 主域不通 | 设 `AXIOM_OKX_HOSTNAME=https://www.okx.reise`（`.env.example` 有占位；实测带 `User-Agent` 可直连，**可用性随时会变，下单前当天重测**），或自行修网络（代理/hosts），再重跑检查单 3–5 项 |
 | 心跳没更新 | 未解锁（预期，不启动）或进程已停 | 解锁后才启动；查 `/api/live/heartbeats` 最新时间 |
