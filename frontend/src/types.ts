@@ -653,6 +653,9 @@ export interface AppSettings {
     timeframe: string;
     risk_per_trade_pct: number;
     max_leverage: number;
+    leverage_min: number;
+    leverage_max: number;
+    margin_mode: string;
     max_drawdown_pct: number;
     daily_loss_limit_pct: number;
     max_open_positions: number;
@@ -665,6 +668,7 @@ export interface AppSettings {
     order_block_lookback: number;
     ote_start: number;
     ote_end: number;
+    trailing_stop_atr: number;
   };
   execution: {
     mode: string;
