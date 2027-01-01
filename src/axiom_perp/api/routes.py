@@ -66,7 +66,10 @@ def dashboard(
     symbol = symbol or runtime.settings.trading.default_symbol
     timeframe = timeframe or runtime.settings.trading.timeframe
 
-    frame = runtime.data.candles(symbol, timeframe, limit=720)
+    # force=True: the dashboard must not read closed candles stale by up to
+    # cache_ttl_seconds (8 s); the OKX client already caches the candle pages
+    # for 1 s, so a refresh costs at most two cheap REST pages.
+    frame = runtime.data.candles(symbol, timeframe, limit=720, force=True)
     if frame is None or frame.empty:
         raise HTTPException(status_code=503, detail="行情数据不可用，且未启用合成数据回退。")
 

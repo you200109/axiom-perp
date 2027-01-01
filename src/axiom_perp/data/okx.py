@@ -7,6 +7,11 @@ Public (no key, rate-limited per IP)
 - ``/api/v5/market/candles`` and ``/api/v5/market/history-candles`` - candle
   rows ``[ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]``, ``confirm=1``
   marks completed bars, max 300 rows per call.
+- ``/api/v5/market/ticker`` - latest ticker snapshot per ``instId``
+  (``last``/``lastSz``/``askPx``/``bidPx``/``open24h``/``high24h``/``low24h``/
+  ``vol24h`` in contracts/``volCcy24h`` in base coin/``ts``/``sodUtc0``).
+  Cached ~1 s so the header price and the forming bar follow the market.
+- ``/api/v5/public/mark-price`` - mark price per ``instId`` (``markPx``, ``ts``).
 - ``/api/v5/market/books?instId=&sz=400`` - order book, depth up to 400 per
   side, levels ``[price, size, orderCount, seq?]``, ``seqId`` identifies the
   snapshot and ``ts`` is the generation time (server cache refreshed ~50 ms,
@@ -152,6 +157,8 @@ def _make_official_transport(timeout: float) -> httpx.BaseTransport:
 INSTRUMENTS_PATH = "/api/v5/public/instruments"
 CANDLES_PATH = "/api/v5/market/candles"
 HISTORY_CANDLES_PATH = "/api/v5/market/history-candles"
+TICKER_PATH = "/api/v5/market/ticker"
+MARK_PRICE_PATH = "/api/v5/public/mark-price"
 BOOKS_PATH = "/api/v5/market/books"
 TRADES_PATH = "/api/v5/market/trades"
 HISTORY_TRADES_PATH = "/api/v5/market/history-trades"
@@ -278,6 +285,7 @@ class OkxClient:
         book_ttl_seconds: float = 0.5,
         trades_ttl_seconds: float = 1.0,
         candles_ttl_seconds: float = 1.0,
+        ticker_ttl_seconds: float = 1.0,
         funding_ttl_seconds: float = 15.0,
         options_ttl_seconds: float = 60.0,
         open_interest_ttl_seconds: float = 60.0,
@@ -304,6 +312,7 @@ class OkxClient:
         self.book_ttl_seconds = float(book_ttl_seconds)
         self.trades_ttl_seconds = float(trades_ttl_seconds)
         self.candles_ttl_seconds = float(candles_ttl_seconds)
+        self.ticker_ttl_seconds = float(ticker_ttl_seconds)
         self.funding_ttl_seconds = float(funding_ttl_seconds)
         self.options_ttl_seconds = float(options_ttl_seconds)
         self.open_interest_ttl_seconds = float(open_interest_ttl_seconds)
@@ -603,6 +612,66 @@ class OkxClient:
             f"candles:{inst_id}:{bar}:{capped}:{history}:{before or ''}:{after or ''}",
             self.candles_ttl_seconds,
             _load,
+        )
+
+    # -------------------------------------------------------------------- ticker
+    def ticker(self, inst_id: str) -> dict[str, Any]:
+        """Latest ticker snapshot (``/api/v5/market/ticker``, ~1 s cache).
+
+        ``last`` is the most recent traded price, ``vol_24h`` is in contracts
+        and ``vol_ccy_24h`` in base coin; ``open_24h``/``sod_utc0`` anchor the
+        24h / UTC-day change.  Numeric fields are ``None`` when OKX omits them.
+        """
+
+        def _load() -> dict[str, Any]:
+            rows = self._rows(self._request(TICKER_PATH, {"instId": inst_id}, "ticker"))
+            if not rows:
+                raise OkxError(f"OKX ticker 数据为空: {inst_id}")
+            row = rows[0]
+            return {
+                "inst_id": str(row.get("instId") or inst_id),
+                "inst_type": str(row.get("instType") or ""),
+                "last": _as_float(row.get("last")),
+                "last_sz": _as_float(row.get("lastSz")),
+                "ask": _as_float(row.get("askPx")),
+                "ask_sz": _as_float(row.get("askSz")),
+                "bid": _as_float(row.get("bidPx")),
+                "bid_sz": _as_float(row.get("bidSz")),
+                "open_24h": _as_float(row.get("open24h")),
+                "high_24h": _as_float(row.get("high24h")),
+                "low_24h": _as_float(row.get("low24h")),
+                "vol_24h": _as_float(row.get("vol24h")),
+                "vol_ccy_24h": _as_float(row.get("volCcy24h")),
+                "sod_utc0": _as_float(row.get("sodUtc0")),
+                "sod_utc8": _as_float(row.get("sodUtc8")),
+                "ts": _as_int(row.get("ts"), 0),
+            }
+
+        return self._cached(f"ticker:{inst_id}", self.ticker_ttl_seconds, _load)
+
+    def mark_price(self, inst_id: str, *, inst_type: str = "SWAP") -> dict[str, Any]:
+        """Mark price snapshot (``/api/v5/public/mark-price``, ~1 s cache)."""
+
+        def _load() -> dict[str, Any]:
+            rows = self._rows(
+                self._request(
+                    MARK_PRICE_PATH,
+                    {"instType": inst_type, "instId": inst_id},
+                    "mark_price",
+                )
+            )
+            if not rows:
+                raise OkxError(f"OKX 标记价格数据为空: {inst_id}")
+            row = rows[0]
+            return {
+                "inst_id": str(row.get("instId") or inst_id),
+                "inst_type": str(row.get("instType") or inst_type),
+                "mark_price": _as_float(row.get("markPx")),
+                "ts": _as_int(row.get("ts"), 0),
+            }
+
+        return self._cached(
+            f"mark-price:{inst_type}:{inst_id}", self.ticker_ttl_seconds, _load
         )
 
     # ----------------------------------------------------------------- order book

@@ -17,6 +17,8 @@
 | --- | --- | --- | --- | --- |
 | `/api/v5/market/candles` | `instId`、`bar`、`limit`、`before`/`after` | 最近 K 线（`bar` 如 `1m`/`15m`/`1H`/`1D`） | 40 次/2 秒 | 每行 `[ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]`；`confirm=1` 表示已收盘；客户端上限 **300 行/次**；最新一根可能未完成，不要轮询 |
 | `/api/v5/market/history-candles` | 同上 | 历史 K 线分页 | 20 次/2 秒 | 客户端上限同为 300 行/次；按 `after`/`before`（ts）向前翻页；可回溯“近年”（recent years） |
+| `/api/v5/market/ticker` | `instId` | 最新成交价与 24h 统计（`OkxClient.ticker()`，缓存 1 s） | 20 次/2 秒 | 返回 `last`、`lastSz`、`askPx`/`bidPx`、`open24h`、`high24h`、`low24h`、`vol24h`（张）、`volCcy24h`（币）、`ts`、`sodUtc0`/`sodUtc8`；仪表盘现价与涨跌幅/24h 高低/成交量由此而来（2027-01-01 实测 `BTC-USDT-SWAP` 字段齐全） |
+| `/api/v5/public/mark-price` | `instType`、`instId` | 标记价格（`OkxClient.mark_price()`，缓存 1 s） | 10 次/2 秒 | 返回 `markPx`、`ts`；仪表盘 `stats.mark_price` 使用，失败时退回 `last` |
 | `/api/v5/market/books` | `instId`、`sz` | 订单簿快照 | 40 次/2 秒 | `sz` 最大 **400** 档/侧；档位 `[price, size, orderCount, ...]`；`seqId` 标识快照、`ts` 为生成时间；服务端缓存约 50 ms 刷新（集合竞价约 1 s） |
 | `/api/v5/market/trades` | `instId`、`limit` | 最近成交 | 100 次/2 秒 | 单次最多 **500** 条，倒序；`side` 为主动方（taker）`buy`/`sell` |
 | `/api/v5/market/history-trades` | `instId`、`type`、`after`（`tradeId`）、`limit` | 历史成交 | 20 次/2 秒（仅二手来源，**未确认**） | 保留最近 **3 个月**；按 `tradeId` 分页（客户端用 `type=1`，从最新一页按 `after` 向后翻页）；`limit` 最大 **100**/次 |
@@ -86,7 +88,7 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 
 - 合约 ID 映射：`BTC/USDT:USDT` → 永续 `BTC-USDT-SWAP`（`perp_inst_id`）、现货 `BTC-USDT`（`spot_inst_id`）、期权族 `BTC-USD`（`option_family`，OKX 期权以 USD 计价）。
 - 期权名称解析：`BTC-USD-220309-33000-C` → `{strike: 33000, is_call: true, expiry: "220309"}`。
-- 缓存 TTL（默认）：合约信息 60 s、订单簿 1 s、逐笔 10 s、K 线 2 s、资金费率 60 s、期权 60 s、持仓量 60 s、tick bands 300 s；私有接口不缓存；失败后该端点族冷却 30 s。
+- 缓存 TTL（默认）：合约信息 60 s、订单簿 0.5 s、逐笔 1 s、K 线 1 s、ticker 1 s、标记价格 1 s、资金费率 15 s、期权 60 s、持仓量 60 s、tick bands 300 s；私有接口不缓存；失败后该端点族冷却 30 s。
 - 签名只在私有请求上附加；公共请求不发送任何认证头。
 - 请求超时取 `settings.data.request_timeout_seconds`。
 - 逐笔成交有两个入口：`trades()` 用 `history-trades` 按 `tradeId` 向窗口起点翻页（`/api/okx/trades` 使用它）；`recent_trades()` 用 `/market/trades` 取最近 ≤ 500 条（单页）。两者都返回带符号的 `{id, ts_ms, price, size}`（主动买为正）。
@@ -123,7 +125,7 @@ sign = base64( HMAC-SHA256( secret, timestamp + METHOD + requestPathWithQuery + 
 ### 5.3.1 自动实时直连（无需外部桥接，已实测）
 
 - 当 `OKX_BASE_URL` 属于 `OFFICIAL_BASES` 时，`OkxClient` 使用 `_make_official_transport()`：只在本地 DNS 解析失败时改用预设 Cloudflare IP（`104.18.32.178` / `172.64.155.78`）建立 TCP 连接，**TLS SNI 和证书校验始终针对 `www.okx.reise` 原域名**，绝不关闭证书验证。
-- 缓存 TTL 已调为实时档位：盘口 0.5 s、逐笔 1 s、K 线 1 s、资金费率 15 s、期权链/持仓量 60 s。
+- 缓存 TTL 已调为实时档位：盘口 0.5 s、逐笔 1 s、K 线 1 s、ticker 1 s、标记价格 1 s、资金费率 15 s、期权链/持仓量 60 s。仪表盘 `/api/dashboard` 的 `stats.price`/`mark_price`/24h 统计取 `/api/v5/market/ticker`（`last` 实时跳动，不再由 1H 已收盘 K 线合成），主图最后一根为合并进来的未收盘 `forming_bar`（见 `live_candle`），`/api/dashboard` 的 K 线读取用 `force=True` 绕过 8 s 的 service 缓存。
 - 2027-01-01 在 `127.0.0.1:8000` 实测（`.env` 配 `OKX_BASE_URL=https://www.okx.reise`、`OKX_SIMULATED=1`）：盘口每次刷新 `book_id` 更新、价格实时跳动；逐笔足迹、GEX 全部实时计算；4 个私有接口（挂单、历史委托、成交明细、账单）签名请求全部返回 `code: "0"`（HTTP 200）。
 - 实测确认该 Key 是 OKX **模拟盘** Key：不带 `x-simulated-trading` 返回 `50101 APIKey does not match current environment`；Passphrase 末尾的句点确实属于密码本身（去掉后报 `50105`），已在 `.env` 中保留句点并设 `OKX_SIMULATED=1`。
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ..analysis.engine import Analysis
@@ -240,6 +241,34 @@ def _direction_summary(
     }
 
 
+def merge_forming_bar(
+    records: list[list[float]], forming_bar: list[float] | None
+) -> list[list[float]]:
+    """Return chart candles with the still-forming bar as the last row.
+
+    ``forming_bar`` is ``[ts, o, h, l, c, v]``. When its open time equals the
+    last closed record's timestamp it replaces that record (the exchange has
+    sealed the bar), when it is newer it is appended as the live last candle.
+    Anything else (missing, malformed, older) leaves ``records`` untouched.
+    """
+    if not records or not forming_bar or len(forming_bar) < 6:
+        return records
+    try:
+        ts = int(forming_bar[0])
+        values = [float(value) for value in forming_bar[1:6]]
+    except (TypeError, ValueError):
+        return records
+    if ts <= 0 or not all(math.isfinite(value) for value in values) or values[3] <= 0:
+        return records
+    row: list[float] = [ts, *values]
+    last_ts = int(records[-1][0])
+    if ts == last_ts:
+        return [*records[:-1], row]
+    if ts > last_ts:
+        return [*records, row]
+    return records
+
+
 def dashboard_payload(
     analysis: Analysis,
     *,
@@ -301,7 +330,7 @@ def dashboard_payload(
         "generated_at": generated_at,
         "source": source,
         "stats": stats,
-        "candles": candles_to_records(analysis.candles),
+        "candles": merge_forming_bar(candles_to_records(analysis.candles), forming_bar),
         "overlays": {
             "swings": [
                 {"time": swing.ts, "price": swing.price, "kind": swing.kind}

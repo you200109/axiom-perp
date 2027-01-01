@@ -1013,3 +1013,96 @@ def test_env_keys_are_never_sent_to_a_non_official_base_url(monkeypatch):
     alt = OkxClient(base_url="https://www.okx.reise", enabled=True, transport=httpx.MockTransport(handler), clock=lambda: NOW)
     assert alt.private_available is True
     assert alt.api_key == "env-key"
+
+
+# ------------------------------------------------------------------- ticker
+def _ticker_payload(inst_id="BTC-USDT-SWAP", last="47711.2") -> dict:
+    return {
+        "code": "0",
+        "msg": "",
+        "data": [
+            {
+                "instType": "SWAP",
+                "instId": inst_id,
+                "last": last,
+                "lastSz": "0.21",
+                "askPx": "47711.3",
+                "askSz": "1388.64",
+                "bidPx": "47711.2",
+                "bidSz": "19.68",
+                "open24h": "49573.8",
+                "high24h": "49702.8",
+                "low24h": "47367.5",
+                "volCcy24h": "95622.9825",
+                "vol24h": "9562298.25",
+                "ts": "1798841645672",
+                "sodUtc0": "49353.4",
+                "sodUtc8": "49076.2",
+            }
+        ],
+    }
+
+
+def test_ticker_parses_fields_with_short_ttl_cache():
+    clock = [NOW]
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return _ok_response(_ticker_payload(last="47711.2" if len(seen) == 1 else "47720.0"))
+
+    client = OkxClient(
+        enabled=True,
+        transport=httpx.MockTransport(handler),
+        clock=lambda: clock[0],
+    )
+    first = client.ticker("BTC-USDT-SWAP")
+    assert seen[0].url.path == "/api/v5/market/ticker"
+    assert dict(seen[0].url.params) == {"instId": "BTC-USDT-SWAP"}
+    assert first["inst_id"] == "BTC-USDT-SWAP"
+    assert first["last"] == pytest.approx(47711.2)
+    assert first["last_sz"] == pytest.approx(0.21)
+    assert first["ask"] == pytest.approx(47711.3)
+    assert first["bid"] == pytest.approx(47711.2)
+    assert first["open_24h"] == pytest.approx(49573.8)
+    assert first["high_24h"] == pytest.approx(49702.8)
+    assert first["low_24h"] == pytest.approx(47367.5)
+    assert first["vol_24h"] == pytest.approx(9562298.25)
+    assert first["vol_ccy_24h"] == pytest.approx(95622.9825)
+    assert first["sod_utc0"] == pytest.approx(49353.4)
+    assert first["ts"] == 1798841645672
+
+    # Served from cache within the 1 s TTL.
+    clock[0] = NOW + 0.5
+    assert client.ticker("BTC-USDT-SWAP")["last"] == pytest.approx(47711.2)
+    assert len(seen) == 1
+
+    # A fresh snapshot after the TTL picks up the new last price.
+    clock[0] = NOW + 1.5
+    assert client.ticker("BTC-USDT-SWAP")["last"] == pytest.approx(47720.0)
+    assert len(seen) == 2
+
+
+def test_ticker_empty_rows_raise():
+    client = _client(lambda request: _ok_response({"code": "0", "msg": "", "data": []}))
+    with pytest.raises(OkxError, match="ticker 数据为空"):
+        client.ticker("BTC-USDT-SWAP")
+
+
+def test_mark_price_parses_mark_px_and_passes_inst_type():
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return _ok_response(
+            {"code": "0", "msg": "", "data": [{"instType": "SWAP", "instId": "BTC-USDT-SWAP", "markPx": "47707.6", "ts": "1798841645672"}]}
+        )
+
+    client = _client(handler)
+    mark = client.mark_price("BTC-USDT-SWAP")
+    assert seen[0].url.path == "/api/v5/public/mark-price"
+    assert dict(seen[0].url.params) == {"instType": "SWAP", "instId": "BTC-USDT-SWAP"}
+    assert mark["mark_price"] == pytest.approx(47707.6)
+    assert mark["ts"] == 1798841645672
+    with pytest.raises(OkxError, match="标记价格数据为空"):
+        _client(lambda request: _ok_response({"code": "0", "msg": "", "data": []})).mark_price("BTC-USDT-SWAP")

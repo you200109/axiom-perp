@@ -80,29 +80,32 @@ class MarketDataService:
             )
         return frame.tail(limit).reset_index(drop=True) if len(frame) > limit else frame.reset_index(drop=True)
 
+    LIVE_MICRO_CACHE_SECONDS = 2.0
+
     def ticker(self, symbol: str) -> dict | None:
-        """Live ticker (2.5s micro-cache) so the header price tracks the exchange in real time."""
+        """Live ticker (<=2s micro-cache) so the header price tracks the exchange in real time."""
         now = time.monotonic()
         with self._lock:
             cached = self._tickers.get(symbol)
-        if cached is not None and now - cached[1] < 2.5:
+        if cached is not None and now - cached[1] < self.LIVE_MICRO_CACHE_SECONDS:
             return cached[0]
         value = self.provider.fetch_ticker(symbol)
         with self._lock:
-            self._tickers[symbol] = (value, now)
+            # Store the completion time so provider latency never stretches the TTL.
+            self._tickers[symbol] = (value, time.monotonic())
         return value
 
     def forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
-        """Currently forming K-line bar for chart display only (2.5s micro-cache)."""
+        """Currently forming K-line bar for chart display only (<=2s micro-cache)."""
         key = (symbol, timeframe)
         now = time.monotonic()
         with self._lock:
             cached = self._live_bars.get(key)
-        if cached is not None and now - cached[1] < 2.5:
+        if cached is not None and now - cached[1] < self.LIVE_MICRO_CACHE_SECONDS:
             return cached[0]
         value = self.provider.fetch_forming_bar(symbol, timeframe)
         with self._lock:
-            self._live_bars[key] = (value, now)
+            self._live_bars[key] = (value, time.monotonic())
         return value
 
     def spec(self, symbol: str) -> InstrumentSpec:

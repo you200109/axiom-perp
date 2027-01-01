@@ -192,6 +192,8 @@ export interface DashboardData {
   };
   signals: Signal[];
   market_notes: string[];
+  /** Newest still-forming bar ``[ts, o, h, l, c, v]`` (also merged as the last `candles` row). */
+  live_candle?: number[] | null;
   derivatives?: DerivativesSnapshot;
   orderbook?: OrderBookSnapshot;
   gex?: GexSnapshot;
