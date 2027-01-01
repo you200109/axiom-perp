@@ -419,7 +419,12 @@ class CommunityDetector:
                         pool.touches += 1
                         pool.level = (pool.level * (pool.touches - 1) + price) / pool.touches
                         pool.last_index = position
-                        pool.confirmed_index = bar
+                        # ``confirmed_index`` stays at the pool's creation bar: it is
+                        # the first bar at which the pool is knowable, and bumping it
+                        # to a later join bar would (a) break prefix-invariance (a
+                        # prefix run can never see a future join) and (b) block
+                        # sweeps between the original confirmation and that join.
+                        # ``last_index`` already records the most recent swing.
                         pool.pip_range = tolerance
                         joined = True
                         break
