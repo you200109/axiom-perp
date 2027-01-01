@@ -33,7 +33,10 @@ def test_default_settings_core_values():
     assert settings.trading.default_symbol == "BTC/USDT:USDT"
     assert settings.trading.timeframe == "15m"
     assert settings.trading.risk_per_trade_pct == 1.0
-    assert settings.trading.max_leverage == 3.0
+    assert settings.trading.max_leverage == 100.0
+    assert settings.trading.leverage_min == 10.0
+    assert settings.trading.leverage_max == 100.0
+    assert settings.trading.margin_mode == "cross"
     assert settings.trading.max_drawdown_pct == 15.0
     assert settings.trading.daily_loss_limit_pct == 3.0
     assert settings.trading.max_open_positions == 1
@@ -45,7 +48,7 @@ def test_default_settings_core_values():
     assert settings.execution.mode == "paper"
     assert settings.execution.starting_equity == 10_000.0
     assert settings.execution.live_trading_enabled is False
-    assert settings.execution.exchange == "gate"
+    assert settings.execution.exchange == "okx"
     assert settings.data.provider == "auto"
     assert settings.data.fallback_synthetic is True
     assert settings.paper.tick_seconds == 15.0
@@ -136,7 +139,7 @@ def test_load_settings_merges_user_file_over_defaults(tmp_path):
     )
     settings = load_settings(path)
     assert settings.trading.risk_per_trade_pct == 2.5
-    assert settings.trading.max_leverage == 3.0
+    assert settings.trading.max_leverage == 100.0
     assert settings.strategy.target_rr == 2.5
 
 
@@ -184,3 +187,43 @@ def test_settings_sections_construct_with_defaults():
     assert StrategyConfig().swing_length == 3
     assert ExecutionConfig().mode == "paper"
     assert DataConfig().fallback_synthetic is True
+
+
+def test_trading_defaults_use_full_cross_10_to_100_leverage():
+    trading = TradingConfig()
+    assert trading.margin_mode == "cross"
+    assert trading.max_leverage == 100.0
+    assert trading.leverage_min == 10.0
+    assert trading.leverage_max == 100.0
+
+
+def test_strategy_defaults_trailing_stop_atr():
+    assert StrategyConfig().trailing_stop_atr == 3.0
+
+
+def test_trading_rejects_leverage_min_greater_than_max():
+    with pytest.raises(ValidationError):
+        TradingConfig(leverage_min=50.0, leverage_max=20.0)
+
+
+def test_trading_rejects_max_leverage_outside_band():
+    with pytest.raises(ValidationError):
+        TradingConfig(leverage_min=10.0, leverage_max=50.0, max_leverage=100.0)
+    with pytest.raises(ValidationError):
+        TradingConfig(leverage_min=20.0, leverage_max=50.0, max_leverage=10.0)
+
+
+def test_trading_rejects_leverage_min_out_of_range():
+    with pytest.raises(ValidationError):
+        TradingConfig(leverage_min=5.0)
+    with pytest.raises(ValidationError):
+        TradingConfig(leverage_max=150.0)
+
+
+def test_trading_rejects_invalid_margin_mode():
+    with pytest.raises(ValidationError):
+        TradingConfig(margin_mode="portfolio")
+
+
+def test_execution_default_exchange_is_okx():
+    assert ExecutionConfig().exchange == "okx"
