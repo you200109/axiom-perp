@@ -64,6 +64,7 @@ class AccountState:
     daily_pnl: float = 0.0
     kill_switch: bool = False
     kill_reason: str = ""
+    halt_kind: str = ""  # "daily" (re-arms on a new UTC day) | "drawdown" (sticky)
     open_positions: int = 0
     exposure: float = 0.0
 
@@ -112,11 +113,20 @@ class RiskManager:
         """Size a position and validate it against every configured limit."""
         reasons: list[str] = []
         stop_distance = abs(entry - stop)
+        trading = self.settings.trading
+        # max_leverage 是风险上限（名义价值 ≤ 权益 × max_leverage）；
+        # leverage_min / leverage_max 是允许的杠杆档位区间。实际杠杆取两者交集。
+        lev_cap = float(trading.max_leverage or 100.0)
+        band_hi = min(float(getattr(trading, "leverage_max", 100.0) or 100.0), lev_cap)
+        band_lo = min(float(getattr(trading, "leverage_min", 10.0) or 10.0), band_hi)
         effective_leverage = clamp(
-            float(leverage or self.settings.trading.max_leverage),
-            1.0,
-            self.settings.trading.max_leverage,
+            float(leverage or band_hi),
+            band_lo,
+            band_hi,
         )
+        # 全仓（cross）：仓位以整个账户权益为保证金，不再单独冻结保证金。
+        margin_mode = getattr(trading, "margin_mode", "cross")
+        cross = margin_mode == "cross"
         risk_amount = self.risk_amount_for(equity)
 
         decision = RiskDecision(
@@ -151,7 +161,7 @@ class RiskManager:
             return decision
 
         notional = quantity * entry
-        margin = safe_div(notional, effective_leverage, 0.0)
+        margin = 0.0 if cross else safe_div(notional, effective_leverage, 0.0)
 
         if self.spec is not None:
             if quantity < self.spec.min_qty:
@@ -180,10 +190,25 @@ class RiskManager:
             reasons.append("叠加现有持仓后总杠杆超限")
             return decision
 
-        direction = 1.0 if side == "long" else -1.0
-        liquidation = entry * (1.0 - direction / effective_leverage)
-        if side == "short":
-            liquidation = entry * (1.0 + 1.0 / effective_leverage)
+        # Liquidation price — same formula as Position.liquidation_price so the
+        # pre-trade estimate and the ledger agree.
+        #   Isolated: only the position margin (notional / leverage) is lost:
+        #             long  entry * (1 - 1/lev + mm), short entry * (1 + 1/lev - mm).
+        #   Cross:    the whole account equity backs the position, so with
+        #             N = quantity * entry and mm the maintenance rate:
+        #             long  p = (N - equity) / (quantity * (1 - mm))  (0 if N <= equity)
+        #             short p = (N + equity) / (quantity * (1 + mm))
+        mm = 0.005
+        qty = max(quantity, 1e-12)
+        if cross and quantity > 0 and equity > 0:
+            if side == "long":
+                liquidation = max((notional - equity) / (qty * (1.0 - mm)), 0.0)
+            else:
+                liquidation = (notional + equity) / (qty * (1.0 + mm))
+        elif side == "long":
+            liquidation = entry * (1.0 - 1.0 / max(effective_leverage, 1.0) + mm)
+        else:
+            liquidation = entry * (1.0 + 1.0 / max(effective_leverage, 1.0) - mm)
 
         decision.approved = True
         decision.quantity = quantity
@@ -193,9 +218,10 @@ class RiskManager:
         decision.liquidation_price = liquidation
         if reward_risk:
             decision.r_multiple = float(reward_risk)
+        mode_label = "全仓" if cross else "逐仓"
         reasons.append(
             f"风险预算 {risk_amount:.2f}（{self.settings.trading.risk_per_trade_pct}%），"
-            f"数量 {quantity}，名义价值 {notional:.2f}，杠杆 {effective_leverage:g}x"
+            f"数量 {quantity}，名义价值 {notional:.2f}，杠杆 {effective_leverage:g}x，{mode_label}"
         )
         return decision
 
@@ -221,17 +247,22 @@ class RiskManager:
         daily_loss_pct = (
             safe_div(-state.daily_pnl, state.day_start_equity, 0.0) * 100.0
         )
-        if daily_loss_pct >= self.settings.trading.daily_loss_limit_pct:
+        # The drawdown breaker takes precedence: once the peak-to-trough
+        # drawdown limit is breached the halt is sticky, so a later daily
+        # loss must not re-label it as the re-armable "daily" halt.
+        if drawdown_pct >= self.settings.trading.max_drawdown_pct:
             state.kill_switch = True
-            state.kill_reason = (
-                f"日内亏损 {daily_loss_pct:.2f}% 达到上限 "
-                f"{self.settings.trading.daily_loss_limit_pct:.2f}%"
-            )
-        elif drawdown_pct >= self.settings.trading.max_drawdown_pct:
-            state.kill_switch = True
+            state.halt_kind = "drawdown"
             state.kill_reason = (
                 f"账户回撤 {drawdown_pct:.2f}% 达到上限 "
                 f"{self.settings.trading.max_drawdown_pct:.2f}%"
+            )
+        elif daily_loss_pct >= self.settings.trading.daily_loss_limit_pct:
+            state.kill_switch = True
+            state.halt_kind = "daily"
+            state.kill_reason = (
+                f"日内亏损 {daily_loss_pct:.2f}% 达到上限 "
+                f"{self.settings.trading.daily_loss_limit_pct:.2f}%"
             )
         return state
 
