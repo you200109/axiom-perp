@@ -73,7 +73,7 @@ def test_build_request_uses_settings_defaults():
     assert request.fee_bps == 4.0
     assert request.slippage_bps == 1.5
     assert request.risk_per_trade_pct == 1.0
-    assert request.max_leverage == 3.0
+    assert request.max_leverage == 100.0
     assert request.max_open_positions == 1
     assert request.min_confidence == 68.0
     assert request.min_rr == 1.8
@@ -276,12 +276,49 @@ def test_backtest_allow_short_false_only_takes_longs(candles):
     assert all(trade["side"] == "long" for trade in result.trades)
 
 
-def test_backtest_high_leverage_triggers_liquidation(candles):
+def test_backtest_high_leverage_cross_does_not_falsely_liquidate(candles):
+    """全仓（cross）下高杠杆不会像逐仓那样被「提前爆仓」。
+
+    旧实现把全仓当逐仓算强平价，50x 时合成数据里频繁出现虚假 liquidation。
+    全仓后账户整体权益共同承担保证金，多头在价格跌破 (N-E)/(qty*(1-mm))
+    之前不会被强平（N ≤ E 时强平价为 0，即价格上不可被强平）。
+    """
     engine = BacktestEngine(Settings())
-    request = BacktestRequest(limit=len(candles), max_leverage=50.0)
+    request = BacktestRequest(limit=len(candles), max_leverage=100.0, margin_mode="cross")
+    result = engine.run(candles, request, "synthetic")
+    reasons = {trade["exit_reason"] for trade in result.trades}
+    assert "liquidation" not in reasons
+
+
+def test_backtest_high_leverage_isolated_still_liquidates(candles):
+    """逐仓（isolated）下高杠杆保留真实的强平语义，作为对照。"""
+    engine = BacktestEngine(Settings())
+    request = BacktestRequest(limit=len(candles), max_leverage=100.0, margin_mode="isolated")
     result = engine.run(candles, request, "synthetic")
     reasons = {trade["exit_reason"] for trade in result.trades}
     assert "liquidation" in reasons
+
+
+def test_daily_loss_limit_rearms_on_a_new_utc_day(candles):
+    """Regression: the daily loss limit used to latch for the whole backtest.
+
+    With a tight limit the engine must still be allowed to trade on later UTC
+    days (the *drawdown* circuit breaker stays latched, the daily one does not).
+    """
+    engine = BacktestEngine(Settings())
+    request = BacktestRequest(
+        limit=len(candles), daily_loss_limit_pct=0.2, max_drawdown_pct=99.0
+    )
+    result = engine.run(candles, request, "synthetic")
+    days = {int(trade["entry_time"]) // 86_400_000 for trade in result.trades}
+    assert len(days) >= 2
+
+
+def test_request_projects_pb_trend_alignment_flag():
+    request = BacktestRequest(pb_credit_trend_alignment=True)
+    assert request.to_strategy_config().pb_credit_trend_alignment is True
+    assert BacktestRequest().to_strategy_config().pb_credit_trend_alignment is False
+    assert "pb_credit_trend_alignment" not in BacktestRequest().to_dict()
 
 
 def test_backtest_result_is_json_serialisable(backtest_result):
