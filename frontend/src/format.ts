@@ -144,6 +144,7 @@ export function dataSourceLabel(value: string): string {
     gateio: 'Gate.io 永续',
     binanceusdm: 'Binance 永续',
     binance_futures: 'Binance 永续',
+    okx: '欧易 OKX 永续',
   };
   return labels[value.toLowerCase()] ?? labels[value] ?? '未知数据源';
 }
