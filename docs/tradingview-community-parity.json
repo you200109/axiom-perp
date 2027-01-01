@@ -1,0 +1,15 @@
+{
+  "version": "1",
+  "base": "a8c28fb",
+  "generated_at": "2027-01-01 10:14:08",
+  "source": "gate",
+  "bars": 1500,
+  "max_hold_bars": 96,
+  "variants": [
+    "pro_default",
+    "engine_parity",
+    "community_strict"
+  ],
+  "data": "Gate USDT perpetual public REST via axiom_perp.data.provider.GateFuturesProvider",
+  "elapsed_s": 11.1
+}
