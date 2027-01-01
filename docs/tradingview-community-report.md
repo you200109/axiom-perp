@@ -174,7 +174,7 @@ for i = 0 to (array.size(myArray) == 0 ? na : array.size(myArray) - 1)
 
 ### 7.2 Gate 真实数据信号对齐（1500 根/序列，`--source gate`）
 
-`fetch` 拉到 4 序列各 1500 根（缓存 `var/community_pine_parity/`）；`run` 产出 `docs/tradingview-community-parity.json` + `.md`：
+`fetch` 拉到 4 序列各 1500 根（缓存 `var/community_pine_parity/`）；`run` 产出于 `docs/tradingview-community-parity.json` + `.md`：
 
 | variant | series | bars | engine 信号 | community 信号 | 同根同向 | 同根同策略同向 | Jaccard | engine 胜率 | community 胜率 | community 分策略 smc/ifvg/ote/pb |
 |---|---|---|---|---|---|---|---|---|---|---|
