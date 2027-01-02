@@ -190,7 +190,95 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
 class OkxError(RuntimeError):
-    """Raised when OKX data cannot be served."""
+    """Raised when OKX data cannot be served.
+
+    Besides the human-readable message (which never contains keys, secrets,
+    passphrases or signatures), structured attributes describe *why* the call
+    failed so callers never mistake a permission error for a local cooldown:
+
+    ``http_status`` HTTP status (``None`` for network/timeout failures),
+    ``code`` OKX business code (e.g. ``"50101"``, ``"50011"``),
+    ``msg`` OKX ``msg`` string, ``kind`` one of ``disabled`` / ``not_configured``
+    / ``insecure_base`` / ``cooldown`` / ``auth`` / ``permission`` /
+    ``rate_limit`` / ``upstream`` / ``transport`` / ``business`` /
+    ``invalid_response`` / ``unknown``, ``cooling_down`` True only for local
+    cooldown replays, ``retryable`` whether another attempt can succeed, and
+    ``path`` the REST path involved.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        code: str | None = None,
+        msg: str = "",
+        kind: str = "unknown",
+        cooling_down: bool = False,
+        retryable: bool = False,
+        path: str = "",
+        cooldown_remaining_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.code = code
+        self.msg = msg
+        self.kind = kind
+        self.cooling_down = bool(cooling_down)
+        self.retryable = bool(retryable)
+        self.path = path
+        self.cooldown_remaining_seconds = cooldown_remaining_seconds
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "message": str(self),
+            "http_status": self.http_status,
+            "code": self.code,
+            "msg": self.msg,
+            "kind": self.kind,
+            "cooling_down": self.cooling_down,
+            "retryable": self.retryable,
+            "path": self.path,
+            "cooldown_remaining_seconds": self.cooldown_remaining_seconds,
+        }
+
+
+# OKX API key / environment / signature error codes (never fixed by retrying).
+_OKX_AUTH_CODES = frozenset(
+    {
+        "50100",  # API key does not exist
+        "50101",  # APIKey does not match current environment (simulated vs live)
+        "50102",  # timestamp drift > 30 s (handled with its own hint below)
+        "50105",  # passphrase incorrect
+        "50107",  # request header OK-ACCESS-KEY can not be empty / invalid key
+        "50108",  # invalid OK-ACCESS-KEY
+        "50109",  # OK-ACCESS-KEY does not exist
+        "50110",  # IP whitelist restriction
+        "50111",  # invalid OK-ACCESS-KEY / IP not in whitelist
+        "50112",  # invalid signature timestamp / expired
+        "50113",  # invalid signature
+        "50114",  # invalid permission / signature
+        "50120",  # IP not in whitelist
+        "50123",  # permission denied
+    }
+)
+_OKX_PERMISSION_CODES = frozenset({"50114", "50115", "50120", "50123", "51004"})
+
+# Known business code hints in Chinese (appended after OKX's own msg/code).
+_OKX_CODE_HINTS: dict[str, str] = {
+    "50101": "APIKey 与当前环境不匹配：若这是模拟盘 Key，请确认 OKX_SIMULATED=1（带 x-simulated-trading: 1）；若是主网 Key，请设 OKX_SIMULATED=0。",
+    "50100": "APIKey 不存在，请核对 OKX_API_KEY 是否正确。",
+    "50102": "请求时间戳与服务器偏差超过 30 秒，请校准本机时间（NTP）。",
+    "50105": "Passphrase 不正确，请核对 OKX_PASSPHRASE。",
+    "50109": "APIKey 不存在或已被删除，请在 OKX 后台核对。",
+    "50110": "APIKey 设置了 IP 白名单，当前出口 IP 不在白名单内：请在 OKX 后台添加当前公网 IP 或解绑白名单。",
+    "50111": "APIKey 或 IP 白名单校验失败，请核对 Key 与绑定的 IP。",
+    "50113": "签名校验失败（signature invalid），请核对 OKX_API_SECRET 是否匹配该 Key。",
+    "50114": "该 API Key 权限不足（未勾选读取/交易权限），请在 OKX 后台为该 Key 开启“读取”权限。",
+    "50120": "当前出口 IP 不在该 API Key 的白名单内，请在 OKX 后台添加当前公网 IP。",
+    "50123": "该 API Key 没有此接口的访问权限，请在 OKX 后台检查权限配置。",
+    "50011": "触发 OKX 频率限制（Too Many Requests，code=50011），请降低轮询并发或稍后重试。",
+}
 
 
 def okx_enabled() -> bool:
@@ -295,7 +383,16 @@ class OkxClient:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.enabled = okx_enabled() if enabled is None else bool(enabled)
-        self.base_url = (base_url or os.getenv("OKX_BASE_URL", "") or OKX_BASE).rstrip("/")
+        default_base = OKX_BASE
+        if not base_url and not os.getenv("OKX_BASE_URL", "").strip():
+            # Honour AXIOM_OKX_HOSTNAME only when it names an official OKX host,
+            # so pointing live.py at an official mirror also moves OkxClient
+            # there without ever leaking keys to an arbitrary domain.
+            env_host = (os.getenv("AXIOM_OKX_HOSTNAME", "") or "").strip().lower()
+            env_host = env_host.removeprefix("https://").removeprefix("http://").strip("/")
+            if env_host in {urlsplit(item).netloc for item in OFFICIAL_BASES}:
+                default_base = f"https://{env_host}"
+        self.base_url = (base_url or os.getenv("OKX_BASE_URL", "") or default_base).rstrip("/")
         # Never read OKX credentials from .env when pointed at a non-official
         # base URL (e.g. a local bridge or relay): signing keys must only go to
         # OKX's official host.
@@ -305,7 +402,11 @@ class OkxClient:
         self.api_secret = (api_secret or (os.getenv("OKX_API_SECRET", "").strip() if self._allow_keys else None)) or None
         self.passphrase = (passphrase or (os.getenv("OKX_PASSPHRASE", "").strip() if self._allow_keys else None)) or None
         if simulated is None:
-            simulated = os.getenv("OKX_SIMULATED", "0").strip().lower() in _TRUE_VALUES
+            raw_sim = os.getenv("OKX_SIMULATED", "")
+            if raw_sim.strip():
+                simulated = raw_sim.strip().lower() in _TRUE_VALUES
+            else:
+                simulated = os.getenv("AXIOM_TESTNET", "0").strip().lower() in _TRUE_VALUES
         self.simulated = bool(simulated)
         self.timeout = float(timeout)
         self.instruments_ttl_seconds = float(instruments_ttl_seconds)
@@ -323,8 +424,10 @@ class OkxClient:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, Any]] = {}
         self._cooldown: dict[str, float] = {}
+        self._cooldown_error: dict[str, str] = {}
         self._http: httpx.Client | None = None
         self.last_error: str | None = None
+        self.last_error_detail: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ state
     @property
@@ -354,7 +457,13 @@ class OkxClient:
         if not self.enabled:
             return False
         with self._lock:
-            return self._clock() >= self._cooldown.get(family, 0.0)
+            now = self._clock()
+            if family == "private":
+                # Private cooldowns are per-endpoint (``private:<path>``); the
+                # family is only "not ready" when every private endpoint cools.
+                ends = [until for key, until in self._cooldown.items() if key.startswith("private:") and now < until]
+                return len(ends) < len(PRIVATE_PATHS)
+            return now >= self._cooldown.get(family, 0.0)
 
     def close(self) -> None:
         with self._lock:
@@ -404,6 +513,28 @@ class OkxClient:
         host = (parsed.hostname or "").lower()
         return host not in {"127.0.0.1", "localhost", "::1"}
 
+    @staticmethod
+    def _cooldown_key(path: str, family: str, signed: bool) -> str:
+        # Public families keep their historical grouping (all books share
+        # ``book``, etc.).  Private endpoints cool down *per endpoint* so a 503
+        # on /trade/orders-pending never blocks /trade/orders-history, /fills
+        # or /account/bills.
+        return f"{family}:{path}" if signed else family
+
+    def _record_error(self, key: str, exc: OkxError, *, cooldown_seconds: float = 0.0) -> OkxError:
+        with self._lock:
+            self.last_error = str(exc)
+            self.last_error_detail = {**exc.to_dict(), "cooldown_key": key}
+            if cooldown_seconds > 0:
+                self._cooldown[key] = self._clock() + float(cooldown_seconds)
+                self._cooldown_error[key] = str(exc)
+            else:
+                # Never leave a stale cooldown blocking an endpoint whose
+                # latest failure is a non-retryable auth/permission error.
+                self._cooldown.pop(key, None)
+                self._cooldown_error.pop(key, None)
+        return exc
+
     def _request(
         self,
         path: str,
@@ -413,23 +544,38 @@ class OkxClient:
         signed: bool = False,
     ) -> Any:
         if not self.enabled:
-            raise OkxError(self.reason() or "OKX 数据不可用")
+            raise OkxError(self.reason() or "OKX 数据不可用", kind="disabled", path=path)
+        key = self._cooldown_key(path, family, signed)
         now = self._clock()
         with self._lock:
-            until = self._cooldown.get(family, 0.0)
-            last_error = self.last_error
+            until = self._cooldown.get(key, 0.0)
+            last_error = self._cooldown_error.get(key, "")
         if now < until:
+            remaining = max(0.0, round(until - now, 2))
             raise OkxError(
-                f"OKX {family} 接口冷却中，稍后自动重试（{last_error or '最近一次请求失败'}）"
+                f"OKX {path} 接口短暂冷却中（剩余 {remaining:.0f}s），最近一次上游失败：{last_error or '未知'}",
+                kind="cooldown",
+                cooling_down=True,
+                retryable=True,
+                path=path,
+                cooldown_remaining_seconds=remaining,
             )
         headers: dict[str, str] = {}
         request_params: dict[str, Any] | None = params
         url = f"{self.base_url}{path}"
         if signed:
             if not self.private_available:
-                raise OkxError(self.private_reason() or "OKX 私有数据不可用")
+                raise OkxError(
+                    self.private_reason() or "OKX 私有数据不可用",
+                    kind="not_configured",
+                    path=path,
+                )
             if self._insecure_base():
-                raise OkxError("OKX_BASE_URL 必须使用 https，私有请求不会向非 https 地址发送凭据。")
+                raise OkxError(
+                    "OKX_BASE_URL 必须使用 https，私有请求不会向非 https 地址发送凭据。",
+                    kind="insecure_base",
+                    path=path,
+                )
             timestamp = self._iso_timestamp()
             # OKX signs the request path *with* its query string, so the exact
             # encoded query sent on the wire is built once, signed, and then
@@ -446,25 +592,156 @@ class OkxClient:
                 headers["x-simulated-trading"] = "1"
             url = f"{self.base_url}{path_with_query}"
             request_params = None
-        try:
-            response = self._http_client().get(url, params=request_params, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
-        except Exception as exc:  # noqa: BLE001 - degrade gracefully
-            with self._lock:
-                self.last_error = f"OKX {path} 请求失败: {exc}"
-                self._cooldown[family] = self._clock() + self.failure_cooldown_seconds
-            raise OkxError(self.last_error) from exc
+
+        # Signed requests are read-only GETs and are the ones affected by
+        # intermittent Cloudflare/upstream 5xx blips (which otherwise trip the
+        # cooldown and hide real status).  Retry them once before failing;
+        # public market-data families keep immediate cooldown semantics.
+        max_attempts = 2 if signed else 1
+        client = self._http_client()
+        response: httpx.Response | None = None
+        payload: Any = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = client.get(url, params=request_params, headers=headers)
+            except Exception as exc:  # noqa: BLE001 - network/timeout class
+                if attempt < max_attempts:
+                    time.sleep(0.25 * attempt)
+                    continue
+                err = OkxError(
+                    f"OKX {path} 请求失败（网络/超时）：{type(exc).__name__}: {str(exc).splitlines()[0][:180]}",
+                    kind="transport",
+                    retryable=True,
+                    path=path,
+                )
+                raise self._record_error(
+                    key, err, cooldown_seconds=min(self.failure_cooldown_seconds, 5.0)
+                ) from exc
+
+            try:
+                payload = response.json()
+            except Exception:  # noqa: BLE001 - non-JSON body (HTML 5xx page etc.)
+                payload = None
+
+            if isinstance(payload, dict):
+                body_code = str(payload.get("code") or "")
+                body_msg = str(payload.get("msg") or "")
+            else:
+                body_code = ""
+                body_msg = response.text[:200].strip() if response.status_code >= 400 else ""
+
+            # Business-level response (HTTP 200 or OKX JSON envelope with code).
+            if response.status_code == 200 and isinstance(payload, dict):
+                code = str(payload.get("code", ""))
+                if code != "0":
+                    msg_text = str(payload.get("msg") or "")
+                    err_kind, hint, retryable = self._classify_code(code, msg_text, None)
+                    message = (
+                        f"OKX {path} 返回错误: {msg_text or code or '缺少 code'}"
+                        f"（code={code or '空'}{hint}）"
+                    )
+                    err = OkxError(
+                        message,
+                        http_status=response.status_code,
+                        code=code or None,
+                        msg=msg_text,
+                        kind=err_kind,
+                        retryable=retryable,
+                        path=path,
+                    )
+                    cooldown_s = 2.0 if err_kind == "rate_limit" else 0.0
+                    raise self._record_error(key, err, cooldown_seconds=cooldown_s)
+                with self._lock:
+                    self.last_error = None
+                    self.last_error_detail = None
+                return payload
+
+            # Non-200 HTTP status (or 200 with non-dict payload): parse OKX's
+            # error body instead of losing it inside raise_for_status().
+            if response.status_code >= 500 or response.status_code in (408, 429):
+                if attempt < max_attempts and response.status_code != 429:
+                    time.sleep(0.25 * attempt)
+                    continue
+
+            if response.status_code >= 400:
+                err_kind, hint, retryable = self._classify_code(
+                    body_code, body_msg, response.status_code
+                )
+                code_label = body_code or f"HTTP {response.status_code}"
+                message = (
+                    f"OKX {path} 请求失败: HTTP {response.status_code}"
+                    + (f" code={body_code}" if body_code else "")
+                    + (f" msg={body_msg}" if body_msg else "")
+                    + (f"（{hint}）" if hint else "")
+                )
+                err = OkxError(
+                    message,
+                    http_status=response.status_code,
+                    code=body_code or None,
+                    msg=body_msg,
+                    kind=err_kind,
+                    retryable=retryable,
+                    path=path,
+                )
+                if err_kind == "rate_limit":
+                    retry_after = _as_float(response.headers.get("retry-after"))
+                    cooldown_s = min(
+                        self.failure_cooldown_seconds,
+                        max(1.0, float(retry_after or 2.0)),
+                    )
+                elif err_kind in {"upstream", "transport"} and response.status_code >= 500:
+                    cooldown_s = min(self.failure_cooldown_seconds, 5.0)
+                else:
+                    # 401/403 and other client errors: do NOT lock into a 30 s
+                    # cooldown that disguises a permission problem as "冷却中".
+                    cooldown_s = 0.0
+                raise self._record_error(key, err, cooldown_seconds=cooldown_s)
+
         if not isinstance(payload, dict):
-            with self._lock:
-                self.last_error = f"OKX {path} 返回格式异常"
-            raise OkxError(self.last_error)
+            err = OkxError(
+                f"OKX {path} 返回格式异常（HTTP {getattr(response, 'status_code', '?')}）",
+                http_status=getattr(response, "status_code", None),
+                kind="invalid_response",
+                path=path,
+            )
+            raise self._record_error(key, err)
+        # 200 with dict payload lacking code="0" (kept for defensive parity).
         code = str(payload.get("code", ""))
-        if code != "0":
-            with self._lock:
-                self.last_error = f"OKX {path} 返回错误: {payload.get('msg') or code or '缺少 code'}"
-            raise OkxError(self.last_error)
-        return payload
+        err = OkxError(
+            f"OKX {path} 返回错误: {payload.get('msg') or code or '缺少 code'}（code={code or '空'}）",
+            http_status=response.status_code if response is not None else 200,
+            code=code or None,
+            msg=str(payload.get("msg") or ""),
+            kind="business",
+            path=path,
+        )
+        raise self._record_error(key, err)
+
+    def _classify_code(
+        self, code: str, msg: str, http_status: int | None
+    ) -> tuple[str, str, bool]:
+        """Return ``(kind, chinese_hint, retryable)`` for an OKX failure."""
+        lower_msg = (msg or "").lower()
+        hint = _OKX_CODE_HINTS.get(code, "")
+        if code == "50101" and self.simulated:
+            hint = _OKX_CODE_HINTS["50101"]
+        if code in _OKX_PERMISSION_CODES or "permission" in lower_msg or "whitelist" in lower_msg:
+            if not hint:
+                hint = "请检查该 API Key 的权限勾选（至少需开启“读取”）及 IP 白名单设置。"
+            return "permission", hint, False
+        if code in _OKX_AUTH_CODES or http_status in (401, 403):
+            if not hint and "permission" in lower_msg:
+                hint = "API Key 权限不足，请在 OKX 后台开启对应权限。"
+            return "auth", hint, False
+        if code == "50011" or http_status == 429 or "too many requests" in lower_msg:
+            return "rate_limit", hint or "触发限流，请稍后重试。", True
+        if code in {"50001", "50003", "50013", "50026"} or (http_status is not None and http_status >= 500):
+            return (
+                "upstream",
+                hint or "OKX/上游网关服务暂时不可用（5xx），已自动重试，稍后自动恢复。",
+                True,
+            )
+        return "business", hint, False
 
     def _cached(self, key: str, ttl_seconds: float, loader: Callable[[], Any]) -> Any:
         now = self._clock()
@@ -986,6 +1263,19 @@ class OkxClient:
         )
 
     # -------------------------------------------------------- private (read-only)
+    def account_config(self) -> dict[str, Any]:
+        """Account configuration (``GET /api/v5/account/config``, read-only).
+
+        Returns the first ``data`` row (``acctLv``, ``posMode``, ``perm``...).
+        Useful to verify *which* environment a key belongs to without placing
+        any order.  Raises :class:`OkxError` with OKX's real code/msg on error.
+        """
+        payload = self._request(
+            "/api/v5/account/config", {}, "private", signed=True
+        )
+        rows = self._rows(payload)
+        return rows[0] if rows else {}
+
     def _private_rows(self, name: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if name not in PRIVATE_PATHS:
             raise OkxError(f"未知的 OKX 私有接口: {name}")

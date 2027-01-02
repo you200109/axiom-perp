@@ -46,6 +46,9 @@ import {
 interface PaperProps {
   settings: AppSettings | null;
   refreshToken: number;
+  /** Chart selection: the paper desk follows it (one market at a time). */
+  symbol?: string;
+  timeframe?: string;
 }
 
 type ActivityTab = 'orders' | 'trades';
@@ -67,7 +70,7 @@ function stringField(record: Record<string, unknown>, ...keys: string[]): string
   return '—';
 }
 
-export function Paper({ settings, refreshToken }: PaperProps) {
+export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps) {
   const [state, setState] = useState<PaperState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -87,7 +90,7 @@ export function Paper({ settings, refreshToken }: PaperProps) {
     let cancelled = false;
     const load = () => {
       api
-        .paper()
+        .paper(symbol && timeframe ? { symbol, timeframe } : undefined)
         .then((next) => {
           if (cancelled) return;
           setState(next);
@@ -103,7 +106,7 @@ export function Paper({ settings, refreshToken }: PaperProps) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [refreshToken, reload]);
+  }, [refreshToken, reload, symbol, timeframe]);
 
   const perform = (action: 'start' | 'stop' | 'reset') => {
     if (action === 'reset' && !window.confirm('确认重置模拟账户？当前持仓、订单和成交记录将被清空。')) {
@@ -113,7 +116,8 @@ export function Paper({ settings, refreshToken }: PaperProps) {
     setError(null);
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
-    const request = action === 'start' ? api.paperStart() : action === 'stop' ? api.paperStop() : api.paperReset();
+    const market = symbol && timeframe ? { symbol, timeframe } : undefined;
+    const request = action === 'start' ? api.paperStart(market) : action === 'stop' ? api.paperStop() : api.paperReset();
     request
       .then((next) => {
         if (mountedRef.current && requestId === requestRef.current) setState(next);
@@ -215,10 +219,47 @@ export function Paper({ settings, refreshToken }: PaperProps) {
           </span>
         </div>
         <div className="engine-strip-meta">
-          <span>最后更新</span>
-          <b>{formatDateTime(state.updated_at)}</b>
+          <span>{state.symbol ?? '—'} · {state.timeframe ?? '—'}</span>
+          <span>最后轮询</span>
+          <b>{formatDateTime(state.last_tick_at ?? state.updated_at)}</b>
         </div>
       </div>
+
+      {(state.warnings ?? []).map((warning) => (
+        <div className="inline-warning error" role="alert" key={warning}>
+          <ShieldAlert size={15} />
+          <span>{warning}</span>
+        </div>
+      ))}
+
+      {state.last_bar && (
+        <Card className="paper-guide">
+          <div className="paper-guide-icon"><Eye size={18} /></div>
+          <div>
+            <strong>最近一根已收盘 K 线（{formatDateTime(state.last_bar.time)}）</strong>
+            <span>
+              引擎信号 {state.last_bar.signals} 个 · 排队 {state.last_bar.passed} 个
+              {state.last_bar.best
+                ? ` · 最佳 ${state.last_bar.best.strategy} ${state.last_bar.best.side} 置信度 ${state.last_bar.best.confidence} RR ${state.last_bar.best.rr}`
+                : ' · 本根没有任何候选通过引擎门槛'}
+            </span>
+            <span>
+              门槛：置信度 ≥ {state.gate?.min_confidence ?? '—'} · RR ≥ {state.gate?.min_rr ?? '—'}
+              （止盈固定 {state.gate?.target_rr ?? '—'}R）· 策略 {state.gate?.enabled_strategies?.join(' / ') ?? '—'}
+              · 待成交信号 {state.pending_signals?.length ?? 0} 个
+            </span>
+          </div>
+          <div className="paper-guide-foot">
+            最近 {state.recent_bars?.length ?? 0} 根合计：
+            {(() => {
+              const bars = state.recent_bars ?? [];
+              const produced = bars.reduce((sum, bar) => sum + bar.signals, 0);
+              const passed = bars.reduce((sum, bar) => sum + bar.passed, 0);
+              return `信号 ${produced} 个，排队 ${passed} 个`;
+            })()}
+          </div>
+        </Card>
+      )}
 
       <div className="stats-grid">
         <MetricCard

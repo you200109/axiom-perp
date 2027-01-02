@@ -45,18 +45,43 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+interface RequestOptions extends RequestInit {
+  /** Abort the request after this many milliseconds (keeps poll loops from hanging). */
+  timeoutMs?: number;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  const { timeoutMs, ...rest } = init ?? {};
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let signal = rest.signal;
+  const controller = new AbortController();
+  if (timeoutMs != null && timeoutMs > 0) {
+    if (rest.signal) {
+      if (rest.signal.aborted) controller.abort();
+      else rest.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      ...init,
+      ...rest,
+      signal,
       headers: {
         'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
+        ...(rest.headers ?? {}),
       },
     });
   } catch {
+    if (timer != null) clearTimeout(timer);
+    if (controller.signal.aborted && !rest.signal?.aborted) {
+      throw new ApiError('请求超时，稍后自动重试。', 0);
+    }
     throw new ApiError('无法连接后端服务，请确认 API 已在 8000 端口启动。', 0);
+  } finally {
+    if (timer != null) clearTimeout(timer);
   }
 
   if (!response.ok) {
@@ -82,12 +107,39 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+/** Lightweight quote payload from ``GET /api/quote`` (no SMC overlays). */
+export interface QuoteSnapshot {
+  symbol: string;
+  timeframe: string;
+  price: number;
+  mark_price?: number | null;
+  change_pct: number;
+  high_24h: number;
+  low_24h: number;
+  volume_24h: number;
+  funding_rate?: number | null;
+  forming_bar?: number[] | null;
+  last_closed_bar?: number[] | null;
+  candles?: number[][];
+  ts: number;
+  ts_iso?: string;
+  source: string;
+  stale?: boolean;
+}
+
 export const api = {
   health: () => request<Health>('/health'),
 
-  dashboard: (symbol: string, timeframe: string) =>
+  dashboard: (symbol: string, timeframe: string, options: { signal?: AbortSignal } = {}) =>
     request<DashboardData>(
       `/dashboard?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
+      { signal: options.signal, timeoutMs: 15_000 },
+    ),
+
+  quote: (symbol: string, timeframe: string, options: { signal?: AbortSignal } = {}) =>
+    request<QuoteSnapshot>(
+      `/quote?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
+      { signal: options.signal, timeoutMs: 4_000 },
     ),
 
   orderbook: (symbol: string, limit = 300) =>
@@ -133,8 +185,20 @@ export const api = {
 
   optimizationStatus: (id: string) => request<OptimizerResult>(`/optimize/${encodeURIComponent(id)}`),
 
-  paper: () => request<PaperState>('/paper'),
-  paperStart: () => request<PaperState>('/paper/start', { method: 'POST' }),
+  /** With ``market`` the paper desk follows the chart's symbol/timeframe. */
+  paper: (market?: { symbol: string; timeframe: string }) =>
+    request<PaperState>(
+      market
+        ? `/paper?symbol=${encodeURIComponent(market.symbol)}&timeframe=${encodeURIComponent(market.timeframe)}`
+        : '/paper',
+    ),
+  paperStart: (market?: { symbol: string; timeframe: string }) =>
+    request<PaperState>(
+      market
+        ? `/paper/start?symbol=${encodeURIComponent(market.symbol)}&timeframe=${encodeURIComponent(market.timeframe)}`
+        : '/paper/start',
+      { method: 'POST' },
+    ),
   paperStop: () => request<PaperState>('/paper/stop', { method: 'POST' }),
   paperReset: () => request<PaperState>('/paper/reset', { method: 'POST' }),
 

@@ -38,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from ..config import StrategyConfig
+from .engine import RR_EPS
 from .indicators import ema, pivot_candidates, wilder_atr
 
 # Same weights as engine.CONFIDENCE_WEIGHTS / STRATEGY_BASE_CONFIDENCE.
@@ -501,10 +502,14 @@ class CommunitySMCEngine:
                     return None
                 if cfg.max_risk_atr > 0.0 and risk > cfg.max_risk_atr * atr_v:
                     return None
-                target = entry + (1.0 if side == 1 else -1.0) * risk * cfg.target_rr
+                # Same rule as engine.SMCEngine._build_signal / the Pine script:
+                # min_rr is a floor, so the take-profit is placed at
+                # max(target_rr, min_rr) stop distances.
+                effective_target_rr = max(float(cfg.target_rr), float(cfg.min_rr))
+                target = entry + (1.0 if side == 1 else -1.0) * risk * effective_target_rr
                 rr = abs(target - entry) / risk
                 conf = self._score(BASE[strategy], factors)
-                if rr < cfg.min_rr or conf < cfg.min_confidence:
+                if rr + RR_EPS < cfg.min_rr or conf < cfg.min_confidence:
                     return None
                 return CommunitySignal(
                     index=i,

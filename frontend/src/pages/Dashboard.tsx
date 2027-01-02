@@ -15,6 +15,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { api } from '../api';
+import type { QuoteSnapshot } from '../api';
 import {
   divergenceSideLabel,
   errorMessage,
@@ -37,6 +38,7 @@ import {
 } from '../format';
 import type { DashboardData, DerivativesSnapshot, Signal } from '../types';
 import { MarketChart } from '../components/Charts';
+import type { MarketChartHandle } from '../components/Charts';
 import { FootprintCard, GexCard, OrderBookCard } from '../components/Microstructure';
 import {
   Badge,
@@ -55,6 +57,16 @@ interface DashboardProps {
   timeframe: string;
   refreshToken: number;
   onSourceChange: (source: string) => void;
+}
+
+const QUOTE_INTERVAL_MS = 1_500;
+const DASHBOARD_INTERVAL_MS = 6_000;
+
+function timeframeToMsLocal(tf: string): number {
+  const match = /^(\d+)([mhdw])$/.exec((tf || '15m').toLowerCase());
+  if (!match) return 15 * 60_000;
+  const factors: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+  return Number(match[1]) * (factors[match[2]] ?? 900_000);
 }
 
 function SignalCard({ signal }: { signal: Signal }) {
@@ -104,11 +116,15 @@ function SignalCard({ signal }: { signal: Signal }) {
 
 export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: DashboardProps) {
   const [data, setData] = useState<DashboardData | null>(null);
+  const [liveQuote, setLiveQuote] = useState<QuoteSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [lastSynced, setLastSynced] = useState<Date | null>(null);
+  const [quoteUpdatedAt, setQuoteUpdatedAt] = useState<number | null>(null);
   const [refreshPaused, setRefreshPaused] = useState(false);
+  const chartHandleRef = useRef<MarketChartHandle | null>(null);
+  const lastAppliedQuoteTsRef = useRef<number>(0);
   const requestRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -119,10 +135,13 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
     };
   }, []);
 
+  // Full SMC dashboard refresh (structure, overlays, microstructure cards):
+  // self-scheduling every 6 s *after* the previous response settles.
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
     let inFlight = false;
+    let controller: AbortController | null = null;
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
     const clearTimer = () => {
@@ -131,13 +150,10 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
         timer = null;
       }
     };
-    const schedule = () => {
+    const schedule = (delayMs = DASHBOARD_INTERVAL_MS) => {
       if (cancelled) return;
       clearTimer();
-      // Self-scheduling 3 s cadence: the next poll starts 3 s after the previous
-      // response settled, so a slow dashboard response (OKX candles + engine)
-      // can never swallow ticks the way a fixed setInterval + inFlight guard did.
-      timer = window.setTimeout(() => load(false), 3_000);
+      timer = window.setTimeout(() => load(false), delayMs);
     };
     const load = (showLoading: boolean) => {
       if (cancelled || inFlight) return;
@@ -148,9 +164,10 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
       }
       clearTimer();
       inFlight = true;
+      controller = new AbortController();
       if (showLoading) setLoading(true);
       api
-        .dashboard(symbol, timeframe)
+        .dashboard(symbol, timeframe, { signal: controller.signal })
         .then((result) => {
           if (cancelled || !mountedRef.current || requestId !== requestRef.current) return;
           setData(result);
@@ -160,6 +177,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
         })
         .catch((reason: unknown) => {
           if (cancelled || !mountedRef.current || requestId !== requestRef.current) return;
+          if (reason instanceof DOMException && reason.name === 'AbortError') return;
           setError(errorMessage(reason));
         })
         .finally(() => {
@@ -175,15 +193,92 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
       const hidden = document.visibilityState === 'hidden';
       setRefreshPaused(hidden);
       if (!hidden) load(false);
-      else clearTimer();
+      else {
+        clearTimer();
+        controller?.abort();
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
       clearTimer();
+      controller?.abort();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [symbol, timeframe, refreshToken, reload, onSourceChange]);
+
+  // Lightweight quote polling every 1.5s: updates price cards immediately and
+  // pushes only the forming candle to MarketChart via ref (no overlay rebuild).
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+
+    const clearTimer = () => {
+      if (timer != null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const applyQuote = (quote: QuoteSnapshot) => {
+      if (cancelled || !mountedRef.current) return;
+      setLiveQuote(quote);
+      setQuoteUpdatedAt(Date.now());
+      if (quote.source) onSourceChange(quote.source);
+      // Drop out-of-order responses that are older than what we already drew.
+      if (quote.ts >= lastAppliedQuoteTsRef.current) {
+        lastAppliedQuoteTsRef.current = quote.ts;
+        chartHandleRef.current?.updateLiveBar(
+          quote.forming_bar,
+          quote.price,
+          timeframeToMsLocal(timeframe),
+        );
+      }
+    };
+
+    const poll = () => {
+      if (cancelled || inFlight) return;
+      if (document.visibilityState === 'hidden') {
+        clearTimer();
+        return;
+      }
+      clearTimer();
+      inFlight = true;
+      controller = new AbortController();
+      api
+        .quote(symbol, timeframe, { signal: controller.signal })
+        .then((quote) => {
+          applyQuote(quote);
+        })
+        .catch(() => {
+          // Quote failures are silent; full dashboard poll surfaces real outages.
+        })
+        .finally(() => {
+          inFlight = false;
+          if (cancelled || document.visibilityState === 'hidden') return;
+          timer = window.setTimeout(poll, QUOTE_INTERVAL_MS);
+        });
+    };
+
+    poll();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        clearTimer();
+        controller?.abort();
+      } else {
+        clearTimer();
+        poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      clearTimer();
+      controller?.abort();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [symbol, timeframe, onSourceChange]);
 
   const orderedSignals = useMemo(() => {
     if (!data) return [];
@@ -225,7 +320,20 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
     );
   }
 
-  const stats = data.stats;
+  // Overlay the latest 1.5s quote onto display fields only; `data` itself is
+  // untouched so MarketChart does not recompute EMA / markers / overlays.
+  const stats = liveQuote
+    ? {
+        ...data.stats,
+        price: liveQuote.price > 0 ? liveQuote.price : data.stats.price,
+        change_pct: Number.isFinite(liveQuote.change_pct) ? liveQuote.change_pct : data.stats.change_pct,
+        high_24h: liveQuote.high_24h > 0 ? liveQuote.high_24h : data.stats.high_24h,
+        low_24h: liveQuote.low_24h > 0 ? liveQuote.low_24h : data.stats.low_24h,
+        volume_24h: liveQuote.volume_24h > 0 ? liveQuote.volume_24h : data.stats.volume_24h,
+        funding_rate: liveQuote.funding_rate ?? data.stats.funding_rate,
+        forming_bar: liveQuote.forming_bar ?? data.stats.forming_bar,
+      }
+    : data.stats;
   const volumeProfile = data.overlays.volume_profile;
   const deltaOverlay = data.overlays.delta;
   const valuePosition = volumeProfile?.position ?? stats.value_position ?? 'unknown';
@@ -272,8 +380,9 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
           <div className="eyebrow">行情指挥台</div>
           <h1>行情工作台</h1>
           <p>
-            {data.symbol} · {data.timeframe} · 最近更新 {formatTime(data.generated_at, false)}
-            {lastSynced ? ` · 自动同步 ${formatTime(lastSynced, false)}` : ''}
+            {data.symbol} · {data.timeframe}
+            {quoteUpdatedAt ? ` · 实时报价 ${formatTime(quoteUpdatedAt, false)}` : ''}
+            {lastSynced ? ` · 结构同步 ${formatTime(lastSynced, false)}` : ''}
           </p>
         </div>
         <div className="heading-tags">
@@ -407,7 +516,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
                 </div>
               }
             />
-            <MarketChart data={data} />
+            <MarketChart ref={chartHandleRef} data={data} />
             <div className="chart-footer">
               <span>滚轮缩放 · 拖动平移 · 悬浮查看开高低收与成交量</span>
               <div>

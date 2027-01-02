@@ -814,7 +814,10 @@ class CommunityDetector:
         if not np.isfinite(risk) or risk <= 0:
             return None
         direction = 1.0 if side == "long" else -1.0
-        rr = float(self.config.target_rr)
+        # min_rr is a floor: never place the take-profit closer than it
+        # (the detector has no rr gate of its own, the backtest applies it).
+        min_rr = float(getattr(self.config, "min_rr", 0.0) or 0.0)
+        rr = max(float(self.config.target_rr), min_rr)
         confidence = min(100.0, max(10.0, 45.0 + max(0.0, float(bonus))))
         return Signal(
             id=f"cm-{bar}-{strategy}-{side}",

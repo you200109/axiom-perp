@@ -646,6 +646,45 @@ export interface PaperState {
     kill_switch: boolean;
   };
   updated_at: string;
+  /** Market the desk is actually trading (one symbol/timeframe at a time). */
+  symbol?: string;
+  timeframe?: string;
+  /** When the loop last polled (moves every tick, not only on a new bar). */
+  last_tick_at?: string;
+  last_bar_time?: string | null;
+  pending_signals?: PaperPendingSignal[];
+  /** What the engine offered on the last closed bar and what the gate kept. */
+  last_bar?: PaperBarDiag | null;
+  recent_bars?: PaperBarDiag[];
+  gate?: {
+    min_confidence: number;
+    min_rr: number;
+    target_rr: number;
+    enabled_strategies: string[];
+  };
+  warnings?: string[];
+}
+
+export interface PaperPendingSignal {
+  id: string;
+  strategy: string;
+  side: string;
+  confidence: number;
+  rr: number;
+  ts: number | null;
+}
+
+export interface PaperBarDiag {
+  ts: number;
+  time: string;
+  signals: number;
+  passed: number;
+  dropped_confidence: number;
+  dropped_rr: number;
+  dropped_strategy: number;
+  best: { strategy: string; side: string; confidence: number; rr: number } | null;
+  min_confidence: number;
+  min_rr: number;
 }
 
 export interface AppSettings {
@@ -665,6 +704,7 @@ export interface AppSettings {
   strategy: {
     min_confidence: number;
     min_rr: number;
+    target_rr?: number;
     swing_length: number;
     equal_level_tolerance_atr: number;
     order_block_lookback: number;
@@ -684,6 +724,8 @@ export interface AppSettings {
   data: {
     provider: string;
     fallback_synthetic: boolean;
+    request_timeout_seconds?: number;
+    cache_ttl_seconds?: number;
   };
 }
 

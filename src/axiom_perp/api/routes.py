@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 
-from ..analysis.engine import SMCEngine
 from ..config import live_trading_allowed
 from ..utils import ms_to_iso, utc_now_ms
 from .schemas import (
@@ -23,15 +22,9 @@ from .schemas import (
     WebhookPayload,
     WebhookResponse,
 )
-from .serializers import dashboard_payload
 
+LOGGER = logging.getLogger("axiom.api.routes")
 router = APIRouter(prefix="/api")
-
-# The three microstructure snapshots are independent Gate calls (a cold trades
-# fetch takes seconds), so the dashboard submits them to a small shared pool:
-# total latency is the slowest card instead of the sum.  Every snapshot method
-# swallows its own errors, so ``future.result()`` never raises in practice.
-_MICRO_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="axiom-micro")
 
 
 def _state(request: Request):
@@ -55,64 +48,56 @@ def health(request: Request) -> HealthResponse:
     )
 
 
+@router.get("/quote")
+def quote(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+) -> dict[str, Any]:
+    """Lightweight real-time quote (ticker + forming bar + 2-bar tail, no SMC/micro).
+
+    Poll this every ~1.5s for a live header price and the forming candle on the
+    chart; poll ``/api/dashboard`` every ~6s for SMC overlays.
+    """
+    runtime = _state(request)
+    symbol = symbol or runtime.settings.trading.default_symbol
+    timeframe = (timeframe or runtime.settings.trading.timeframe).strip().lower()
+    if timeframe not in _PAPER_TIMEFRAMES:
+        raise HTTPException(status_code=422, detail=f"不支持的周期：{timeframe}")
+    return runtime.quote_snapshot(symbol, timeframe)
+
+
 @router.get("/dashboard")
 def dashboard(
     request: Request,
     symbol: str = Query(default="", max_length=32),
     timeframe: str = Query(default="", max_length=8),
 ) -> dict[str, Any]:
-    """Market workbench payload: candles, SMC overlays and the latest signals."""
+    """Market workbench payload: candles, SMC overlays and the latest signals.
+
+    SMC structure is cached (4s TTL for fresh results, background refresh for
+    older closed-bar analyses) and refreshed with the live quote on every call;
+    microstructure cards come from a TTL cache + background prefetch pool so a
+    slow Gate / OKX / CoinGlass snapshot never stalls the response.
+    """
     runtime = _state(request)
     symbol = symbol or runtime.settings.trading.default_symbol
-    timeframe = timeframe or runtime.settings.trading.timeframe
+    timeframe = (timeframe or runtime.settings.trading.timeframe).strip().lower()
+    if timeframe not in _PAPER_TIMEFRAMES:
+        raise HTTPException(status_code=422, detail=f"不支持的周期：{timeframe}")
+    try:
+        return runtime.dashboard_snapshot(symbol, timeframe)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        from .state import MarketDataUnavailableError
 
-    # force=True: the dashboard must not read closed candles stale by up to
-    # cache_ttl_seconds (8 s); the OKX client already caches the candle pages
-    # for 1 s, so a refresh costs at most two cheap REST pages.
-    frame = runtime.data.candles(symbol, timeframe, limit=720, force=True)
-    if frame is None or frame.empty:
-        raise HTTPException(status_code=503, detail="行情数据不可用，且未启用合成数据回退。")
-
-    engine = SMCEngine(runtime.settings.strategy)
-    analysis = engine.run(frame, symbol, timeframe)
-    ticker = runtime.data.ticker(symbol)
-    forming_bar = runtime.data.forming_bar(symbol, timeframe)
-    payload = dashboard_payload(
-        analysis,
-        source=runtime.data.source,
-        symbol=symbol,
-        timeframe=timeframe,
-        generated_at=ms_to_iso(utc_now_ms()),
-        strategy_config=runtime.settings.strategy,
-        ticker=ticker,
-        forming_bar=forming_bar,
-    )
-    payload["derivatives"] = runtime.coinglass.snapshot(
-        symbol, runtime.settings.execution.exchange
-    )
-    # Microstructure cards (roadmap items 3-5).  Each snapshot degrades to
-    # ``available = False`` with a Chinese reason and never raises.  The
-    # footprint card always reads recent 1-minute buckets of taker flow, so its
-    # granularity does not depend on the chart timeframe; the OHLCV fallback
-    # still uses the chart's candles.
-    futures = {
-        "orderbook": _MICRO_POOL.submit(runtime.order_book_snapshot, symbol),
-        "gex": _MICRO_POOL.submit(runtime.gex_snapshot, symbol),
-        "footprint": _MICRO_POOL.submit(
-            runtime.footprint_snapshot,
-            symbol,
-            timeframe=timeframe,
-            minutes=3,
-            max_pages=3,
-            bucket_ms=60_000,
-        ),
-    }
-    for key, future in futures.items():
-        try:
-            payload[key] = future.result()
-        except Exception as exc:  # pragma: no cover - snapshots already guard
-            payload[key] = {"available": False, "reason": f"微观结构快照失败: {exc}"}
-    return payload
+        if isinstance(exc, MarketDataUnavailableError):
+            raise HTTPException(
+                status_code=503, detail="行情数据不可用，且未启用合成数据回退。"
+            ) from exc
+        LOGGER.exception("dashboard 构建失败 (%s %s)", symbol, timeframe)
+        raise HTTPException(status_code=503, detail=f"行情数据不可用：{exc}") from exc
 
 
 @router.get("/orderbook")
@@ -393,11 +378,70 @@ def optimization_status(request: Request, run_id: str) -> dict[str, Any]:
     return result.to_dict()
 
 
-@router.get("/paper")
-def paper_state(request: Request) -> dict[str, Any]:
-    """Current paper-trading snapshot."""
+_PAPER_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w"}
+
+
+def _paper_market(
+    request: Request,
+    symbol: str = "",
+    timeframe: str = "",
+    *,
+    switch: bool = False,
+) -> dict[str, Any]:
+    """Return the paper desk snapshot; switch market only on explicit ``switch=True``.
+
+    Plain ``GET /api/paper`` (polled by the UI) never changes the market the desk
+    is trading, so switching the dashboard chart to 4h to read price action does
+    not drag the live paper positions over to 4h.  Only ``POST /api/paper/start``
+    or ``POST /api/paper/market`` applies an explicit market change (and the desk
+    itself still refuses a timeframe change while positions/pending orders exist).
+    """
     runtime = _state(request)
+    timeframe = (timeframe or "").strip().lower()
+    if timeframe and timeframe not in _PAPER_TIMEFRAMES:
+        raise HTTPException(status_code=422, detail=f"不支持的周期：{timeframe}")
+    if switch and (symbol or timeframe):
+        current_symbol = (
+            getattr(runtime.desk, "_symbol_override", None)
+            or runtime.settings.paper.symbol
+            or runtime.settings.trading.default_symbol
+        )
+        runtime.desk.set_market((symbol or current_symbol).strip(), timeframe or runtime.settings.paper.timeframe)
     return runtime.paper_snapshot()
+
+
+@router.get("/paper")
+def paper_state(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+) -> dict[str, Any]:
+    """Current paper-trading snapshot (query params never switch the desk's market)."""
+    return _paper_market(request, symbol, timeframe, switch=False)
+
+
+@router.post("/paper/market")
+def paper_set_market(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+) -> dict[str, Any]:
+    """Explicitly switch the market watched by the paper desk."""
+    if not symbol and not timeframe:
+        raise HTTPException(status_code=422, detail="请提供要切换的 symbol 或 timeframe。")
+    return _paper_market(request, symbol, timeframe, switch=True)
+
+
+@router.get("/autotrade")
+def autotrade_status(request: Request) -> dict[str, Any]:
+    """AutoTrader scheduler status: mode, live gates, paper supervision and last actions."""
+    runtime = _state(request)
+    trader = getattr(runtime, "auto_trader", None)
+    if trader is None:
+        from ..execution.auto_trader import AutoTrader
+
+        trader = AutoTrader(runtime)
+    return trader.status()
 
 
 # ------------------------------------------------------------------ evolution
@@ -429,9 +473,15 @@ def evolution_run(request: Request, payload: EvolutionPayload) -> dict[str, Any]
 
 
 @router.post("/paper/start")
-def paper_start(request: Request) -> dict[str, Any]:
-    """Start the paper trading loop."""
+def paper_start(
+    request: Request,
+    symbol: str = Query(default="", max_length=32),
+    timeframe: str = Query(default="", max_length=8),
+) -> dict[str, Any]:
+    """Start the paper trading loop (explicitly switches to symbol/timeframe if given)."""
     runtime = _state(request)
+    if symbol or timeframe:
+        _paper_market(request, symbol, timeframe, switch=True)
     runtime.desk.start()
     return runtime.paper_snapshot()
 
@@ -441,6 +491,9 @@ def paper_stop(request: Request) -> dict[str, Any]:
     """Stop the paper trading loop without closing open positions."""
     runtime = _state(request)
     runtime.desk.stop()
+    trader = getattr(runtime, "auto_trader", None)
+    if trader is not None and hasattr(trader, "notify_manual_paper_stop"):
+        trader.notify_manual_paper_stop()
     return runtime.paper_snapshot()
 
 
@@ -471,6 +524,8 @@ def write_settings(request: Request, payload: SettingsPatch) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"设置校验失败：{exc}") from exc
     runtime.storage.log_settings(patch)
+    for warning in getattr(runtime, "last_settings_warnings", None) or []:
+        LOGGER.warning("PUT /api/settings 自洽修正: %s", warning)
     return updated.to_dict()
 
 
@@ -658,12 +713,26 @@ async def tradingview_webhook(request: Request) -> WebhookResponse:
     del runtime.webhook_events[:-200]
     runtime.storage.audit("tv_webhook", str(event), received_at)
 
+    # Hand the alert to AutoTrader (records it in /api/autotrade, and only places
+    # a live order when every live hard-lock is open; never blocks >3s budget).
+    detail = "已记录 TradingView 告警。"
+    trader = getattr(runtime, "auto_trader", None)
+    if trader is not None and hasattr(trader, "handle_webhook"):
+        try:
+            outcome = await asyncio.wait_for(
+                asyncio.to_thread(trader.handle_webhook, event), timeout=2.2
+            )
+            if isinstance(outcome, dict) and outcome.get("detail"):
+                detail = f"{detail} {outcome['detail']}"
+        except Exception as exc:  # noqa: BLE001 - webhook must still respond <3s
+            LOGGER.warning("AutoTrader webhook 处理未完成：%s", exc)
+
     return WebhookResponse(
         status="ok",
         received_at=ms_to_iso(received_at),
         signal_id=event["id"],
         accepted=True,
-        detail="已记录 TradingView 告警。",
+        detail=detail,
     )
 
 

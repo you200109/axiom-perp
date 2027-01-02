@@ -37,6 +37,10 @@ from .volume_profile import (
 )
 from .zones import FVGTracker, LiquidityTracker, OTECalculator, OrderBlockTracker
 
+# Tolerance for comparing a reward/risk ratio recomputed from prices against
+# the configured minimum (floating-point round-off only, not a relaxation).
+RR_EPS = 1e-9
+
 CONFIDENCE_WEIGHTS = {
     "liquidity_sweep": 20.0,
     "structure_choch": 20.0,
@@ -132,13 +136,19 @@ class SMCEngine:
         if risk <= 0 or not np.isfinite(risk) or not np.isfinite(entry):
             return None
         direction = 1.0 if side == "long" else -1.0
-        target = entry + direction * risk * self.config.target_rr
+        # min_rr is a *floor* on the reward/risk ratio, so the take-profit is
+        # placed at max(target_rr, min_rr) stop distances.  Placing it at
+        # target_rr alone made ``rr`` identically ``target_rr`` and a min_rr
+        # above target_rr silently rejected every candidate (rr < min_rr).
+        effective_target_rr = max(float(self.config.target_rr), float(self.config.min_rr))
+        target = entry + direction * risk * effective_target_rr
         confidence = STRATEGY_BASE_CONFIDENCE.get(strategy, 20.0) + sum(
             CONFIDENCE_WEIGHTS.get(key, 0.0) for key in factors
         )
         confidence = float(min(99.0, max(0.0, confidence)))
+        # The ratio is measured from the prices actually set, not assumed.
         rr = safe_div(abs(target - entry), risk, 0.0)
-        if rr < self.config.min_rr or confidence < self.config.min_confidence:
+        if rr + RR_EPS < float(self.config.min_rr) or confidence < self.config.min_confidence:
             return None
         return Signal(
             id=f"sig-{index}-{strategy}",

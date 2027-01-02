@@ -313,7 +313,9 @@ export default function App() {
             <Backtest symbol={symbol} timeframe={timeframe} refreshToken={refreshToken} />
           )}
           {section === 'optimizer' && <Optimizer symbol={symbol} timeframe={timeframe} />}
-          {section === 'paper' && <Paper settings={settings} refreshToken={refreshToken} />}
+          {section === 'paper' && (
+            <Paper settings={settings} refreshToken={refreshToken} symbol={symbol} timeframe={timeframe} />
+          )}
           {section === 'risk' && <Risk settings={settings} refreshToken={refreshToken} />}
           {section === 'settings' && <Settings onSaved={onSettingsSaved} />}
         </main>

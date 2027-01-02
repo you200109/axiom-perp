@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from ..config import validate_data_provider
 
 
 class BacktestPayload(BaseModel):
@@ -64,6 +66,15 @@ class SettingsPatch(BaseModel):
     data: dict[str, Any] | None = None
     paper: dict[str, Any] | None = None
     evolution: dict[str, Any] | None = None
+
+    @field_validator("data")
+    @classmethod
+    def _check_data(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None or "provider" not in value or value["provider"] is None:
+            return value
+        cleaned = dict(value)
+        cleaned["provider"] = validate_data_provider(value["provider"])
+        return cleaned
 
     def to_patch(self) -> dict[str, Any]:
         """Drop empty sections so a partial update never wipes unrelated config."""
