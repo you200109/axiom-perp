@@ -115,12 +115,20 @@ def _backtest_digest(r) -> str:
 
 @pytest.fixture(scope="module")
 def synthetic_frame():
-    return generate_synthetic_candles("BTC/USDT:USDT", "15m", limit=220, seed=17)
+    frame = generate_synthetic_candles("BTC/USDT:USDT", "15m", limit=220, seed=17)
+    # The generator anchors its last bar to the wall clock; pin the timestamps
+    # to the golden capture (last bar ts = GOLDEN["series_last"][1]) so the
+    # golden digest does not change whenever a 15-minute bucket rolls over.
+    shift = int(GOLDEN["series_last"][1]) - int(frame["ts"].iloc[-1])
+    if shift:
+        frame = frame.copy()
+        frame["ts"] = frame["ts"] + shift
+    return frame
 
 
 @pytest.fixture(scope="module")
-def synthetic_params():
-    frame = generate_synthetic_candles("BTC/USDT:USDT", "15m", limit=220, seed=17)
+def synthetic_params(synthetic_frame):
+    frame = synthetic_frame
     return (
         frame["ts"].to_numpy(dtype="int64"),
         frame["high"].to_numpy(dtype="float64"),
