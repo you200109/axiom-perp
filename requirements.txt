@@ -1,4 +1,4 @@
-# 与 pyproject.toml [project].dependencies 对应的可复现锁定版本（Python 3.13 验证）
+# 与 pyproject.toml [project].dependencies 约束一致、锁定本地已验证环境版本（Python 3.13 实测通过）
 # 直接依赖（版本与 pyproject.toml 约束一致）
 fastapi==0.121.3
 uvicorn[standard]==0.38.0
@@ -11,15 +11,15 @@ optuna==4.9.0
 python-dotenv==1.2.5
 scipy==1.18.1
 
-# 传递依赖锁定（保证 Linux/Windows 上解析结果一致）
-alembic==1.20.1
-annotated-doc==0.0.7
-annotated-types==0.9.0
-anyio==4.16.0
+# 传递依赖锁定（直接依赖的递归闭包，均取自本地 .venv 实际安装且经 PyPI 核验的版本）
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
 aiohttp-fast-zlib==0.3.0
 aiosignal==1.4.0
+alembic==1.20.1
+annotated-doc==0.0.7
+annotated-types==0.9.0
+anyio==4.16.0
 attrs==26.1.0
 certifi==2026.11.20
 cffi==2.1.1
@@ -35,6 +35,7 @@ httpcore==1.0.9
 httptools==0.9.0
 idna==3.18
 mako==1.4.3
+markupsafe==3.0.4
 multidict==6.9.1
 packaging==26.4
 propcache==0.5.2
@@ -45,14 +46,15 @@ pytz==2026.6
 pyyaml==6.0.5
 requests==2.34.2
 sqlalchemy==2.1.10
-starlette==1.3.1
+starlette==0.50.0
 tqdm==4.70.2
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
 urllib3==2.8.0
-uvloop==0.23.0
+uvloop==0.23.0; sys_platform != "win32"
 watchfiles==1.3.0
 websockets==15.0.1
+winloop==0.8.2; sys_platform == "win32"
 yarl==1.25.1
 zlib-ng==1.1.0
