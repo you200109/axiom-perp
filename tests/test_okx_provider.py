@@ -162,6 +162,94 @@ def test_fetch_ticker_composes_24h_fields_from_hourly_candles():
     assert ticker["funding_rate"] == pytest.approx(0.0001)
 
 
+def _ticker_client(*, last: str = "47711.2", mark_px: str | None = "47707.6", seen: list[dict] | None = None) -> OkxClient:
+    """OkxClient serving a live ticker + optional mark price (both public)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if seen is not None:
+            seen.append({"path": path, **dict(request.url.params)})
+        if path == "/api/v5/market/ticker":
+            return _ok(
+                {
+                    "code": "0",
+                    "msg": "",
+                    "data": [
+                        {
+                            "instType": "SWAP",
+                            "instId": "BTC-USDT-SWAP",
+                            "last": last,
+                            "lastSz": "0.21",
+                            "askPx": "47711.3",
+                            "bidPx": "47711.2",
+                            "open24h": "49573.8",
+                            "high24h": "49702.8",
+                            "low24h": "47367.5",
+                            "volCcy24h": "95622.9825",
+                            "vol24h": "9562298.25",
+                            "ts": "1798841645672",
+                            "sodUtc0": "49353.4",
+                        }
+                    ],
+                }
+            )
+        if path == "/api/v5/public/mark-price":
+            rows = [{"instType": "SWAP", "instId": "BTC-USDT-SWAP", "markPx": mark_px, "ts": "1798841645672"}] if mark_px else []
+            return _ok({"code": "0", "msg": "", "data": rows})
+        if path == "/api/v5/public/instruments":
+            return _ok({"code": "0", "msg": "", "data": [_swap_instrument()]})
+        if path == "/api/v5/public/funding-rate":
+            return _ok({"code": "0", "msg": "", "data": [{"instId": "BTC-USDT-SWAP", "fundingRate": "0.0001", "fundingTime": "1699999999000"}]})
+        return _ok({"code": "0", "msg": "", "data": []})
+
+    return OkxClient(
+        enabled=True,
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+        candles_ttl_seconds=0.0,
+        instruments_ttl_seconds=0.0,
+    )
+
+
+def test_fetch_ticker_uses_live_ticker_last_and_24h_fields():
+    seen: list[dict] = []
+    provider = OkxFuturesProvider(client=_ticker_client(last="47711.2", mark_px="47707.6", seen=seen))
+    ticker = provider.fetch_ticker("BTC/USDT:USDT")
+
+    assert [call["path"] for call in seen][:2] == ["/api/v5/market/ticker", "/api/v5/public/instruments"]
+    assert "/api/v5/market/candles" not in [call["path"] for call in seen]  # no 1H synthesis
+    assert ticker["last"] == pytest.approx(47711.2)
+    assert ticker["mark_price"] == pytest.approx(47707.6)
+    assert ticker["funding_rate"] == pytest.approx(0.0001)
+    assert ticker["high_24h"] == pytest.approx(49702.8)
+    assert ticker["low_24h"] == pytest.approx(47367.5)
+    # change = last / open24h - 1
+    assert ticker["change_percentage"] == pytest.approx((47711.2 / 49573.8 - 1.0) * 100.0)
+    # volCcy24h is base coin; quote volume = base * last
+    assert ticker["volume_24h_base"] == pytest.approx(95622.9825)
+    assert ticker["volume_24h"] == pytest.approx(95622.9825 * 47711.2)
+    assert ticker["volume_24h_quote"] == ticker["volume_24h"]
+    assert ticker["quanto_multiplier"] == pytest.approx(0.01)
+
+
+def test_fetch_ticker_falls_back_to_last_when_mark_price_unavailable():
+    provider = OkxFuturesProvider(client=_ticker_client(last="47711.2", mark_px=None))
+    ticker = provider.fetch_ticker("BTC/USDT:USDT")
+    assert ticker["last"] == pytest.approx(47711.2)
+    assert ticker["mark_price"] == pytest.approx(47711.2)
+
+
+def test_fetch_ticker_falls_back_to_hourly_composition_when_ticker_is_empty():
+    hourly = _series(30, 1000 * STEP_15M)
+    seen: list[dict] = []
+    client = _mock_client({None: hourly}, seen)
+    ticker = OkxFuturesProvider(client=client).fetch_ticker("BTC/USDT:USDT")
+    assert any(call["path"] == "/api/v5/market/ticker" for call in seen)
+    assert any(call["path"] == "/api/v5/market/candles" for call in seen)
+    assert ticker["last"] == pytest.approx(100.0 + 29)
+    assert ticker["mark_price"] == pytest.approx(ticker["last"])
+
+
 def test_fetch_forming_bar_returns_newest_row():
     rows = _series(3, 1000 * STEP_15M)
     rows[0] = _candle_row(2000 * STEP_15M, 555.0, confirm=0)
