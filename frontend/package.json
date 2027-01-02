@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@nandkapadia/lightweight-charts-pro-core": "^0.2.0",
-    "echarts": "^5.5.1",
+    "echarts": "^6.1.0",
     "lightweight-charts": "^5.4.0",
     "lightweight-charts-drawing": "^0.12.2",
     "lucide-react": "^0.468.0",
