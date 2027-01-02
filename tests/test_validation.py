@@ -187,6 +187,28 @@ def test_random_signal_baseline_is_deterministic_for_same_seed(candles):
     assert first.values("avg_r") != third.values("avg_r")
 
 
+def test_random_signal_baseline_parallel_threads_match_serial_exactly(candles, monkeypatch):
+    import axiom_perp.backtest.validation as validation
+
+    frame = candles.iloc[:160].reset_index(drop=True)
+    request = BacktestRequest(limit=160)
+    monkeypatch.setattr(validation, "_null_trial_workers", lambda trials: 4)
+    parallel = random_signal_baseline(frame, request, trials=32, seed=123)
+    monkeypatch.setattr(validation, "_null_trial_workers", lambda trials: 1)
+    serial = random_signal_baseline(frame, request, trials=32, seed=123)
+    assert parallel.trials == serial.trials == 32
+    for metric in DEFAULT_METRICS:
+        assert parallel.values(metric) == serial.values(metric)
+    # Deterministic across repeated parallel runs (trial order is preserved).
+    monkeypatch.setattr(validation, "_null_trial_workers", lambda trials: 4)
+    again = random_signal_baseline(frame, request, trials=32, seed=123)
+    for metric in DEFAULT_METRICS:
+        assert again.values(metric) == serial.values(metric)
+    # Small trial counts stay serial (deterministic single-thread default path).
+    monkeypatch.undo()
+    assert validation._null_trial_workers(8) == 1
+
+
 def test_random_signal_baseline_rejects_empty_and_none():
     request = BacktestRequest(limit=120)
     with pytest.raises(ValueError):

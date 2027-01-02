@@ -26,7 +26,9 @@ References
 from __future__ import annotations
 
 import math
+import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -497,6 +499,21 @@ def _simulate_random_trial(
     return metrics
 
 
+# Threads (not processes) parallelise the independent trials: measured on the
+# 32-core host, 16 threads cut 200 trials from ~6.7s to ~2.5-2.7s (~2.5-2.8x)
+# while a spawn ProcessPoolExecutor was slower than serial (import/startup of
+# 4-32 interpreters cost 16-70s; pickling pandas/scipy state adds more).
+_NULL_MAX_WORKERS = 16
+_NULL_PARALLEL_MIN_TRIALS = 32
+
+
+def _null_trial_workers(trials: int) -> int:
+    """Number of worker threads for the random-entry null trials."""
+    if trials < _NULL_PARALLEL_MIN_TRIALS:
+        return 1
+    return max(1, min(os.cpu_count() or 1, _NULL_MAX_WORKERS, trials))
+
+
 def random_signal_baseline(
     candles: pd.DataFrame,
     request: Any,
@@ -507,7 +524,14 @@ def random_signal_baseline(
     spec: InstrumentSpec | None = None,
     metric_names: Sequence[str] = DEFAULT_METRICS,
 ) -> NullDistribution:
-    """Build the random-entry null distribution for the given candles."""
+    """Build the random-entry null distribution for the given candles.
+
+    Trial ``i`` uses ``random.Random(seed + i)`` and touches no shared mutable
+    state, so the trials are independent and their values do not depend on
+    execution order.  Larger runs fan the trials out over a small thread pool
+    and collect them in trial-index order, yielding a distribution that is
+    bit-identical to the serial loop.
+    """
     if candles is None or candles.empty:
         raise ValueError("行情数据为空，无法建立随机对照分布。")
 
@@ -525,7 +549,10 @@ def random_signal_baseline(
     )
 
     distribution = NullDistribution(trials=trials)
-    for trial_index in range(max(1, trials)):
+    active_metrics = [metric for metric in metric_names if hasattr(distribution, metric)]
+    total = max(1, trials)
+
+    def _run_trial(trial_index: int) -> list[float]:
         rng = random.Random(seed + trial_index)
         metrics = _simulate_random_trial(
             candles,
@@ -542,10 +569,19 @@ def random_signal_baseline(
             risk,
             bars_per_year,
         )
-        for metric in metric_names:
-            if not hasattr(distribution, metric):
-                continue
-            getattr(distribution, metric).append(float(metrics.get(metric, 0.0)))
+        return [float(metrics.get(metric, 0.0)) for metric in active_metrics]
+
+    workers = _null_trial_workers(total)
+    if workers <= 1:
+        rows = [_run_trial(trial_index) for trial_index in range(total)]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="axiom-null") as pool:
+            # ``map`` preserves trial-index order, so samples append exactly as
+            # the serial loop appended them.
+            rows = list(pool.map(_run_trial, range(total)))
+    for row in rows:
+        for metric, value in zip(active_metrics, row):
+            getattr(distribution, metric).append(value)
     return distribution
 
 
