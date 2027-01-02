@@ -13,7 +13,7 @@ from axiom_perp.analysis.volume_profile import (
     bar_delta,
     cumulative_delta,
 )
-from axiom_perp.api.serializers import dashboard_payload
+from axiom_perp.api.serializers import dashboard_payload, merge_forming_bar
 from axiom_perp.backtest.engine import BacktestEngine, BacktestRequest
 from axiom_perp.backtest.validation import significance_report
 from axiom_perp.config import StrategyConfig
@@ -477,6 +477,62 @@ def test_dashboard_payload_short_frames_do_not_crash(candles):
         )
         assert payload["direction"]["action"] in {"watch", "long", "short"}
         json.dumps(payload, ensure_ascii=False)
+
+
+# ------------------------------------------------------ live forming candle
+def test_merge_forming_bar_appends_newer_bar_and_replaces_same_timestamp():
+    records = [[1000, 1.0, 2.0, 0.5, 1.5, 10.0], [2000, 1.5, 2.5, 1.0, 2.0, 12.0]]
+    # Newer forming bar -> appended as the live last candle.
+    merged = merge_forming_bar(records, [3000, 2.0, 2.4, 1.8, 2.3, 5.0])
+    assert len(merged) == 3
+    assert merged[-1] == [3000, 2.0, 2.4, 1.8, 2.3, 5.0]
+    assert merged[:2] == records
+    # Same timestamp as the last closed bar -> replaced (exchange sealed the bar).
+    sealed = merge_forming_bar(records, [2000, 1.5, 2.6, 1.0, 2.55, 13.0])
+    assert len(sealed) == 2
+    assert sealed[-1] == [2000, 1.5, 2.6, 1.0, 2.55, 13.0]
+    assert sealed[0] == records[0]
+    # Missing / older / malformed forming bars leave the records untouched.
+    assert merge_forming_bar(records, None) == records
+    assert merge_forming_bar(records, []) == records
+    assert merge_forming_bar(records, [1500, 1.0, 2.0, 0.5, 1.5, 1.0]) == records
+    assert merge_forming_bar(records, [3000, 1.0, "x", 0.5, 1.5, 1.0]) == records
+    assert merge_forming_bar([], [3000, 2.0, 2.4, 1.8, 2.3, 5.0]) == []
+
+
+def test_dashboard_payload_chart_candles_include_live_forming_bar(candles):
+    analysis = SMCEngine().run(candles)
+    last_ts = int(candles["ts"].iloc[-1])
+    new_ts = last_ts + 15 * 60 * 1000
+    forming = [new_ts, 10.0, 11.0, 9.5, 10.5, 3.0]
+    payload = dashboard_payload(
+        analysis,
+        source="okx",
+        symbol="BTC/USDT:USDT",
+        timeframe="15m",
+        generated_at="2026-01-01T00:00:00+00:00",
+        forming_bar=forming,
+    )
+    assert len(payload["candles"]) == len(candles) + 1
+    assert payload["candles"][-1] == forming
+    assert payload["live_candle"] == forming
+    assert payload["stats"]["forming_bar"] == forming
+    # Overlays stay computed from the closed analysis frame (not the live bar).
+    assert len(payload["overlays"]["delta"]["series"]) == len(candles)
+    assert len(payload["overlays"]["volume_profile"]["series"]) == len(candles) - 4
+
+    # A forming bar sealed on the last closed timestamp replaces that record.
+    sealed = [last_ts, 1.0, 2.0, 0.5, 1.75, 4.0]
+    payload = dashboard_payload(
+        analysis,
+        source="okx",
+        symbol="BTC/USDT:USDT",
+        timeframe="15m",
+        generated_at="2026-01-01T00:00:00+00:00",
+        forming_bar=sealed,
+    )
+    assert len(payload["candles"]) == len(candles)
+    assert payload["candles"][-1] == sealed
 
 
 # ------------------------------------------------- config / backtest / gate
