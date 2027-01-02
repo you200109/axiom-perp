@@ -484,6 +484,9 @@ class LiveBroker:
         self._protection_reports: dict[str, dict[str, Any]] = {}
         self._reconcile_reports: dict[str, dict[str, Any]] = {}
         self._background_lock = threading.RLock()
+        # Serialise protective-order placement ticks so a synchronous tick never
+        # races the background monitor thread on the same entry fill.
+        self._protection_tick_lock = threading.Lock()
         self._protection_thread: threading.Thread | None = None
         self._protection_stop = threading.Event()
         # Account-level risk state (peak / day-start equity, breaker).  Persisted
@@ -3034,51 +3037,77 @@ class LiveBroker:
             return
 
         # Non-OKX: attach protective reduce-only orders for newly filled qty.
-        protected_qty = float(state.get("protected_qty") or 0.0)
-        new_qty = filled - protected_qty
-        placed_ok = True
-        prot: list[LiveOrderResult] = []
-        if new_qty > 1e-12:
-            # Quantise to spec so small increments that round to 0 are skipped.
-            try:
-                spec = self.spec_for(symbol)
-                quantised = spec.quantize_qty(new_qty)
-                if quantised <= 0 or quantised < spec.min_qty:
-                    # Too small to place yet; if order finished (canceled/closed)
-                    # nothing more will fill — report rather than loop forever.
-                    quantised = 0.0
-            except Exception:  # noqa: BLE001
-                quantised = new_qty
-            if quantised > 0:
-                import hashlib
+        # Serialise placement so a manual synchronous tick and the background
+        # monitor thread cannot both place protective legs for the same fill.
+        with self._protection_tick_lock:
+            live_state = self._protection_watch.get(cid)
+            last_report = self._protection_reports.get(cid) or {}
+            protected_qty = float(state.get("protected_qty") or 0.0)
+            if last_report.get("status") == "attached_on_fill":
+                protected_qty = max(protected_qty, float(last_report.get("protected_quantity") or 0.0))
+            if live_state is not None:
+                protected_qty = max(protected_qty, float(live_state.get("protected_qty") or 0.0))
 
-                tag = hashlib.blake2s(
-                    f"{cid}:{round(filled, 8)}".encode("utf-8"), digest_size=4
-                ).hexdigest()[:6]
-                clean_cid = "".join(ch for ch in cid if ch.isalnum())
-                prot = self._protective_for(
-                    request, quantised, f"{clean_cid[:14]}{tag}"
-                )
-                placed_ok = bool(prot) and all(item.ok for item in prot)
+            new_qty = filled - protected_qty
+            placed_ok = True
+            prot: list[LiveOrderResult] = []
+            if new_qty > 1e-12:
+                # Quantise to spec so small increments that round to 0 are skipped.
+                try:
+                    spec = self.spec_for(symbol)
+                    quantised = spec.quantize_qty(new_qty)
+                    if quantised <= 0 or quantised < spec.min_qty:
+                        # Too small to place yet; if order finished (canceled/closed)
+                        # nothing more will fill — report rather than loop forever.
+                        quantised = 0.0
+                except Exception:  # noqa: BLE001
+                    quantised = new_qty
+                if quantised > 0:
+                    import hashlib
+
+                    tag = hashlib.blake2s(
+                        f"{cid}:{round(filled, 8)}".encode("utf-8"), digest_size=4
+                    ).hexdigest()[:6]
+                    clean_cid = "".join(ch for ch in cid if ch.isalnum())
+                    prot = self._protective_for(
+                        request, quantised, f"{clean_cid[:14]}{tag}"
+                    )
+                    # Protective client_order_ids are deterministic for a given
+                    # cumulative fill: a ``duplicate`` on retry of that exact fill
+                    # means the leg is already resting on the exchange (e.g. SL
+                    # placed on the first try while TP failed), not a failure.
+                    placed_ok = bool(prot) and all(
+                        item.ok or item.status == "duplicate" for item in prot
+                    )
+                    self._protection_reports[cid] = {
+                        "client_order_id": cid,
+                        "status": "attached_on_fill" if placed_ok else "failed",
+                        "protected_quantity": filled if placed_ok else protected_qty,
+                        "protective": [item.to_dict() for item in prot],
+                    }
+                    if placed_ok:
+                        state["protected_qty"] = filled
+                        if live_state is not None:
+                            live_state["protected_qty"] = filled
+            elif protected_qty > 0 and last_report.get("status") != "attached_on_fill":
                 self._protection_reports[cid] = {
                     "client_order_id": cid,
-                    "status": "attached_on_fill" if placed_ok else "failed",
-                    "protected_quantity": filled if placed_ok else protected_qty,
-                    "protective": [item.to_dict() for item in prot],
+                    "status": "attached_on_fill",
+                    "protected_quantity": protected_qty,
                 }
-                if placed_ok:
-                    state["protected_qty"] = filled
 
-        terminal = status_str in {"closed", "canceled", "cancelled", "expired"} or (amount > 0 and filled >= amount)
-        if terminal:
-            with self._background_lock:
-                self._protection_watch.pop(cid, None)
-            if cid not in self._protection_reports:
-                self._protection_reports[cid] = {
-                    "client_order_id": cid,
-                    "status": "completed_no_fill" if filled <= 0 else "attached_on_fill",
-                    "filled": filled,
-                }
+            terminal = status_str in {"closed", "canceled", "cancelled", "expired"} or (amount > 0 and filled >= amount)
+            if terminal:
+                with self._background_lock:
+                    self._protection_watch.pop(cid, None)
+                if cid not in self._protection_reports or self._protection_reports[cid].get("status") == "attached_on_fill":
+                    prev_report = self._protection_reports.get(cid) or {}
+                    self._protection_reports[cid] = {
+                        **prev_report,
+                        "client_order_id": cid,
+                        "status": "completed_no_fill" if filled <= 0 else "attached_on_fill",
+                        "filled": filled,
+                    }
 
     def stamp(self) -> int:
         """Current wall-clock timestamp in milliseconds."""

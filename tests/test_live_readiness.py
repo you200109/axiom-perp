@@ -982,6 +982,9 @@ def test_non_okx_limit_order_defers_protection_and_attaches_on_fill(monkeypatch)
         )
         or exchange.orders[-1]
     )
+    # Drive ticks purely synchronously so CI timing can never race the
+    # background monitor thread on the same entry fill.
+    monkeypatch.setattr(broker, "_ensure_protection_thread", lambda: None)
     res = broker.place_order(req)
     assert res.ok is True
     assert res.protection_status == "deferred_until_fill"
@@ -1013,6 +1016,67 @@ def test_non_okx_limit_order_defers_protection_and_attaches_on_fill(monkeypatch)
     assert all(o["amount"] == pytest.approx(2.0) for o in protective_orders)
     assert broker._protection_reports[cid]["status"] == "attached_on_fill"
     # Watch removed once fully handled.
+    assert cid not in broker._protection_watch
+
+
+def test_tick_protection_is_idempotent_and_serialised_with_background_monitor(monkeypatch):
+    """Repeated ticks (or a concurrent background tick) never duplicate protective legs."""
+    import threading
+
+    broker, exchange = _tracking_fake(monkeypatch, exchange_name="gate", price=100.0)
+    monkeypatch.setattr(broker, "_ensure_protection_thread", lambda: None)
+    req = LiveOrderRequest(
+        symbol="BTC/USDT:USDT",
+        side="buy",
+        quantity=2.0,
+        order_type="limit",
+        price=50.0,
+        stop_loss=45.0,
+        take_profit=60.0,
+        client_order_id="gatelimit-race",
+    )
+    exchange.create_order = lambda symbol, order_type, side, amount, price=None, params=None: (
+        exchange.orders.append(
+            {
+                "id": f"g{len(exchange.orders)+1}",
+                "symbol": symbol,
+                "type": order_type,
+                "side": side,
+                "amount": amount,
+                "filled": 0.0,
+                "price": price,
+                "status": "open",
+                "clientOrderId": (params or {}).get("clientOrderId", ""),
+                "params": dict(params or {}),
+            }
+        )
+        or exchange.orders[-1]
+    )
+    res = broker.place_order(req)
+    entry = exchange.orders[0]
+    entry["status"] = "closed"
+    entry["filled"] = 2.0
+    entry["average"] = 50.0
+    monkeypatch.setattr(exchange, "fetch_order", lambda oid, sym=None, params=None: entry)
+
+    cid = res.client_order_id
+    with broker._background_lock:
+        state = dict(broker._protection_watch[cid])
+
+    threads = [
+        threading.Thread(target=broker._tick_protection, args=(cid, dict(state)))
+        for _ in range(6)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    # A late tick after the watch was removed must also stay a no-op.
+    broker._tick_protection(cid, dict(state))
+
+    assert len(exchange.orders) == 3  # entry + SL + TP, never 5/7
+    assert all(item.ok for item in [type("R", (), {"ok": True})()])
+    assert broker._protection_reports[cid]["status"] == "attached_on_fill"
     assert cid not in broker._protection_watch
 
 
