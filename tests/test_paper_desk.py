@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
+from axiom_perp.data.models import InstrumentSpec
 from axiom_perp.data.service import MarketDataService
-from axiom_perp.execution.desk import PaperDesk
+from axiom_perp.execution.desk import PaperDesk, default_state_path
 
 MS_15M = 900_000
 DAY_MS = 86_400_000
@@ -329,3 +330,258 @@ def test_set_market_keeps_timeframe_while_positions_or_pending_exist(desk):
         desk._ledger.close_position(position_id, 100.0, DAY1 + 3 * MS_15M, "test", bars_held=1)
     assert desk.set_market("BTC/USDT:USDT", "1h") == "1h"
     assert desk.snapshot()["timeframe"] == "1h"
+
+
+# --------------------------------------------------------------------------
+# Persistence (state_path, restore, reset cleanup, corruption tolerance)
+# --------------------------------------------------------------------------
+def test_pytest_environment_disables_default_persistence(synthetic_settings, monkeypatch, tmp_path):
+    default_file = tmp_path / "var" / "paper_desk_state.json"
+    monkeypatch.setenv("AXIOM_PAPER_STATE_PATH", str(default_file))
+    assert "PYTEST_CURRENT_TEST" in __import__("os").environ
+
+    desk = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings))
+    assert desk._state_path is None
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    assert not default_file.exists()
+
+    # Explicit state_path still works inside pytest.
+    explicit = tmp_path / "explicit.json"
+    desk2 = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=explicit)
+    desk2._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    assert explicit.exists()
+
+
+def test_paper_desk_restores_position_equity_and_cursor_after_rebuild(synthetic_settings, tmp_path):
+    state_file = tmp_path / "paper_state.json"
+    service = MarketDataService(synthetic_settings)
+    desk = PaperDesk(synthetic_settings, service, state_path=state_file)
+
+    # Adopt 2 bars, queue a signal on bar 1, fill it on bar 2.
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    signal = _Signal(index=1, stop=90.0, take_profit=150.0)
+    signal.entry = 100.0
+    signal.ts = DAY1 + MS_15M
+    desk._process(
+        _bar_frame(DAY1 + MS_15M, 2), SimpleNamespace(signals=[signal]), "15m"
+    )
+    assert len(desk._pending) == 1
+    # Also exercise pending-signal persistence separately below.
+    desk._process(
+        _bar_frame(DAY1 + 2 * MS_15M, 2), _no_signals(), "15m"
+    )
+    assert len(desk._ledger.positions) == 1
+    assert state_file.exists()
+
+    expected_balance = desk._ledger.balance
+    expected_equity = desk._ledger.equity
+    expected_last_ts = desk._last_ts
+    expected_pos_id = next(iter(desk._ledger.positions))
+
+    # Rebuild a fresh instance pointing at the same file.
+    rebuilt = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    snap = rebuilt.snapshot()
+    assert len(snap["positions"]) == 1
+    assert snap["positions"][0]["id"] == expected_pos_id
+    assert rebuilt._ledger.balance == pytest.approx(expected_balance)
+    assert rebuilt._ledger.equity == pytest.approx(expected_equity)
+    assert rebuilt._last_ts == expected_last_ts
+    assert rebuilt._state.day_start_equity == pytest.approx(desk._state.day_start_equity)
+    # Ledger id counter resumed beyond the restored ids (no duplicate pos-1).
+    assert rebuilt._ledger.next_id("pos") != expected_pos_id
+
+    # New bars after restart resume from _last_ts (not re-adopting from scratch).
+    # Window has 3 bars: idx0 = DAY1+2*15m (old), idx1 = DAY1+3*15m (= last_ts, old),
+    # idx2 = DAY1+4*15m (new).
+    signal2 = _Signal(index=2, stop=90.0, take_profit=150.0)
+    signal2.ts = DAY1 + 4 * MS_15M
+    rebuilt._process(
+        _bar_frame(DAY1 + 2 * MS_15M, 3), SimpleNamespace(signals=[signal2]), "15m"
+    )
+    assert rebuilt._last_ts == DAY1 + 4 * MS_15M
+    assert [s.id for s in rebuilt._pending] == [signal2.id]
+    # A tick through the real data service also advances only bars > _last_ts.
+    rebuilt.tick()
+    assert rebuilt._last_ts >= DAY1 + 4 * MS_15M
+
+
+def test_paper_desk_persists_pending_orders_kill_switch_and_overrides(synthetic_settings, tmp_path):
+    state_file = tmp_path / "paper_state.json"
+    desk = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    desk.set_market("ETH/USDT:USDT", "15m")
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    signal = _Signal(index=1)
+    signal.entry = 100.0
+    signal.ts = DAY1 + MS_15M
+    desk._process(
+        _bar_frame(DAY1 + MS_15M, 2), SimpleNamespace(signals=[signal]), "15m"
+    )
+    desk._state.kill_switch = True
+    desk._state.halt_kind = "drawdown"
+    desk._state.kill_reason = "test halt"
+    desk._save_state()
+
+    rebuilt = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    snap = rebuilt.snapshot()
+    assert rebuilt._symbol_override == "ETH/USDT:USDT"
+    assert snap["symbol"] == "ETH/USDT:USDT"
+    assert len(rebuilt._pending) == 1
+    assert rebuilt._pending[0].strategy == "ifvg"
+    assert rebuilt._pending[0].stop == pytest.approx(98.0)
+    assert snap["risk"]["kill_switch"] is True
+    assert snap["risk"]["halt_kind"] == "drawdown"
+    assert snap["risk"]["kill_reason"] == "test halt"
+
+
+def test_paper_desk_reset_removes_state_file_and_corrupt_file_is_tolerated(synthetic_settings, tmp_path):
+    state_file = tmp_path / "paper_state.json"
+    desk = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    assert state_file.exists()
+    desk.reset()
+    assert not state_file.exists()
+    rebuilt = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    assert rebuilt.snapshot()["equity"] == pytest.approx(10_000.0)
+
+    # Corrupt JSON: starts fresh with a warning instead of raising.
+    state_file.write_text("{not valid json", encoding="utf-8")
+    recovered = PaperDesk(synthetic_settings, MarketDataService(synthetic_settings), state_path=state_file)
+    snap = recovered.snapshot()
+    assert snap["equity"] == pytest.approx(10_000.0)
+    assert snap["positions"] == []
+    assert any("损坏" in w for w in snap["warnings"])
+
+
+def test_default_state_path_not_created_during_tests(monkeypatch):
+    monkeypatch.delenv("AXIOM_PAPER_STATE_PATH", raising=False)
+    assert default_state_path().name == "paper_desk_state.json"
+
+
+# --------------------------------------------------------------------------
+# Instrument spec wiring into risk sizing
+# --------------------------------------------------------------------------
+def test_refresh_spec_from_data_service_updates_risk_spec_and_quantizes(synthetic_settings):
+    real_spec = InstrumentSpec(
+        symbol="BTC/USDT:USDT", tick_size=0.1, step_size=0.01, min_qty=0.01, min_notional=5.0
+    )
+
+    class _Data:
+        def __init__(self):
+            self.spec_calls = 0
+
+        def spec(self, symbol):
+            self.spec_calls += 1
+            return real_spec
+
+        def candles(self, symbol, timeframe, limit=720):
+            return _bar_frame(DAY1, 4)
+
+    data = _Data()
+    desk = PaperDesk(synthetic_settings, data)
+    desk._refresh_spec("BTC/USDT:USDT")
+    assert desk.risk.spec is real_spec
+    # Quantisation to 0.01 step applies inside risk.evaluate.
+    decision = desk.risk.evaluate(
+        equity=10_000.0, entry=100.0, stop=98.5, side="long", leverage=10.0
+    )
+    assert decision.quantity == pytest.approx(int(decision.quantity * 100) / 100, abs=1e-9)
+    # Second tick within SPEC_REFRESH_TICKS reuses cache (no repeated fetch).
+    desk.tick()
+    desk.tick()
+    assert data.spec_calls == 1
+
+
+def test_refresh_spec_degrades_silently_for_mocks_and_exceptions(synthetic_settings):
+    # MagicMock-like object with a non-InstrumentSpec spec() must not leak into risk.spec.
+    class _WeirdSpecData:
+        def spec(self, symbol):
+            return object()
+
+        def candles(self, symbol, timeframe, limit=720):
+            return _bar_frame(DAY1, 3)
+
+    desk = PaperDesk(synthetic_settings, _WeirdSpecData())
+    desk.tick()
+    assert desk.risk.spec is None
+    decision = desk.risk.evaluate(equity=10_000.0, entry=100.0, stop=99.0, side="long")
+    assert decision.approved is True
+
+    # Raising spec() is swallowed and tick still succeeds.
+    class _RaisingSpecData:
+        def spec(self, symbol):
+            raise RuntimeError("venue down")
+
+        def candles(self, symbol, timeframe, limit=720):
+            return _bar_frame(DAY1, 3)
+
+    desk2 = PaperDesk(synthetic_settings, _RaisingSpecData())
+    desk2.tick()
+    assert desk2.risk.spec is None
+    assert desk2.snapshot()["last_bar_ts"] == DAY1 + 2 * MS_15M
+
+    # set_market refreshes the spec for the new symbol.
+    seen = []
+
+    class _RecordingSpecData:
+        def spec(self, symbol):
+            seen.append(symbol)
+            return InstrumentSpec(symbol=symbol, step_size=0.001, min_qty=0.001)
+
+    desk3 = PaperDesk(synthetic_settings, _RecordingSpecData())
+    desk3.set_market("SOL/USDT:USDT", "15m")
+    assert "SOL/USDT:USDT" in seen
+    assert desk3.risk.spec is not None and desk3.risk.spec.symbol == "SOL/USDT:USDT"
+
+
+# --------------------------------------------------------------------------
+# apply_settings market auto-follow
+# --------------------------------------------------------------------------
+def test_apply_settings_follows_paper_market_when_flat(synthetic_settings, tmp_path):
+    settings_copy = synthetic_settings.model_copy(deep=True)
+    desk = PaperDesk(settings_copy, MarketDataService(settings_copy), state_path=tmp_path / "s.json")
+    assert (desk._symbol_override, desk._timeframe_override) == (None, None)
+
+    new_settings = settings_copy.model_copy(deep=True)
+    new_settings.paper.symbol = "SOL/USDT:USDT"
+    new_settings.paper.timeframe = "1h"
+    desk.apply_settings(new_settings)
+    snap = desk.snapshot()
+    assert snap["symbol"] == "SOL/USDT:USDT"
+    assert snap["timeframe"] == "1h"
+    assert desk._last_ts is None
+
+
+def test_apply_settings_keeps_market_and_warns_when_position_open(synthetic_settings, tmp_path):
+    settings_copy = synthetic_settings.model_copy(deep=True)
+    desk = PaperDesk(settings_copy, MarketDataService(settings_copy), state_path=tmp_path / "s.json")
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    desk._ledger.open_position(
+        symbol=desk.settings.paper.symbol,
+        side="long",
+        quantity=0.1,
+        entry_price=100.0,
+        stop_price=90.0,
+        take_profit=130.0,
+        strategy="ifvg",
+        ts=DAY1,
+        leverage=10.0,
+    )
+    original_symbol = desk.settings.paper.symbol
+    original_timeframe = desk.settings.paper.timeframe
+
+    new_settings = settings_copy.model_copy(deep=True)
+    new_settings.paper.symbol = "DOGE/USDT:USDT"
+    new_settings.paper.timeframe = "1h"
+    desk.apply_settings(new_settings)
+    snap = desk.snapshot()
+    assert snap["symbol"] == original_symbol
+    assert snap["timeframe"] == original_timeframe
+    assert any("平仓后自动跟随" in w for w in snap["warnings"])
+
+    # Once flat, the next settings apply follows the pending change.
+    for pos_id in list(desk._ledger.positions):
+        desk._ledger.close_position(pos_id, 100.0, DAY1 + MS_15M, "test", bars_held=1)
+    desk.apply_settings(new_settings)
+    assert desk.snapshot()["symbol"] == "DOGE/USDT:USDT"
+    assert desk.snapshot()["timeframe"] == "1h"
+

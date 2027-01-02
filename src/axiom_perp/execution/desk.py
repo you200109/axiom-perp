@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -276,6 +277,7 @@ class PaperDesk:
         settings: Settings,
         data_service: MarketDataService,
         spec: InstrumentSpec | None = None,
+        state_path: Path | str | None = None,
     ) -> None:
         self.settings = settings
         self.data = data_service
@@ -310,8 +312,29 @@ class PaperDesk:
         # idle desk explains itself instead of only saying "running").
         self._last_bar_diag: dict[str, Any] | None = None
         self._recent_bars: list[dict[str, Any]] = []
+        self._spec_cache: dict[str, InstrumentSpec] = {}
+        self._spec_fetch_tick: dict[str, int] = {}
+        self._tick_count = 0
+        self._market_follow_blocked = False
+        self._market_warning = ""
+        self._extra_warnings: list[str] = []
+        # Last settings.paper market tuple seen from construction / apply_settings,
+        # so runtime set_market() overrides survive unrelated settings reloads.
+        self._last_settings_market: tuple[str, str] = (
+            str(settings.paper.symbol or ""),
+            str(settings.paper.timeframe or ""),
+        )
+        if state_path is not None:
+            self._state_path: Path | None = Path(state_path)
+        elif _is_test_process():
+            # Never read or overwrite the live paper account from unit tests.
+            self._state_path = None
+        else:
+            self._state_path = default_state_path()
+        if self._state_path is not None and self._state_path.exists():
+            self._restore_state()
 
-    def set_market(self, symbol: str, timeframe: str) -> None:
+    def set_market(self, symbol: str, timeframe: str) -> str | None:
         """Switch the market watched by the paper desk (re-adopts history on next tick).
 
         Returns the timeframe now in effect.  A timeframe the running engine
@@ -350,7 +373,12 @@ class PaperDesk:
                 self._analysis_cache = None
             # Positions keep the symbol they were opened on: relabelling them to
             # the new market would falsify the trade history.
-            return timeframe
+            self._market_follow_blocked = False
+            self._market_warning = ""
+        # Refresh instrument filters and persist the new override outside the lock.
+        self._refresh_spec(symbol, force=True)
+        self._save_state()
+        return timeframe
 
     # ------------------------------------------------------------- lifecycle
     def _fresh_ledger(self) -> Ledger:
@@ -404,6 +432,17 @@ class PaperDesk:
             self._last_bar_diag = None
             self._recent_bars.clear()
             self._updated_at = utc_now_ms()
+            self._extra_warnings.clear()
+            self._market_follow_blocked = False
+            self._market_warning = ""
+            self._save_state()
+            if self._state_path is not None:
+                # Removing the file (rather than leaving a stale snapshot) means
+                # a restart before the next bar starts from a clean slate.
+                try:
+                    self._state_path.unlink(missing_ok=True)
+                except OSError as exc:  # pragma: no cover - disk permissions
+                    LOGGER.warning("paper desk state file removal failed: %s", exc)
         self._emit("engine", {"status": "reset"})
 
     def apply_settings(self, settings: Settings) -> None:
@@ -414,6 +453,17 @@ class PaperDesk:
         the old configuration (stale risk limits, fees and funding rate).
         """
         with self._lock:
+            prev_paper_market = self._last_settings_market
+            cur_symbol = (
+                self._symbol_override
+                or self.settings.paper.symbol
+                or settings.trading.default_symbol
+            )
+            cur_timeframe = (
+                self._timeframe_override
+                or self.settings.paper.timeframe
+                or settings.trading.timeframe
+            )
             self.settings = settings
             self.risk.settings = settings
             self._analysis_cache = None
@@ -423,6 +473,41 @@ class PaperDesk:
             costs.slippage_bps = execution.slippage_bps
             costs.funding_rate_bps = execution.funding_rate_bps
             costs.funding_interval_bars = max(1, int(execution.funding_interval_bars))
+
+            new_paper_market = (
+                str(settings.paper.symbol or ""),
+                str(settings.paper.timeframe or ""),
+            )
+            if new_paper_market != prev_paper_market:
+                target_symbol = new_paper_market[0] or cur_symbol
+                target_timeframe = new_paper_market[1] or cur_timeframe
+                if (target_symbol, target_timeframe) != (cur_symbol, cur_timeframe):
+                    if self._ledger.open_positions == 0 and not self._pending:
+                        # RLock: calling set_market under our lock is re-entrant.
+                        self.set_market(target_symbol, target_timeframe)
+                        self._last_settings_market = new_paper_market
+                    else:
+                        # Pin the market currently being traded via explicit
+                        # overrides: self.settings.paper already holds the new
+                        # values, so without overrides tick()/snapshot() would
+                        # switch symbol underneath open positions.  Leave
+                        # _last_settings_market untouched so a later apply
+                        # retries once the desk is flat.
+                        self._symbol_override = cur_symbol
+                        self._timeframe_override = cur_timeframe
+                        self._current_symbol = cur_symbol
+                        self._market_follow_blocked = True
+                        self._market_warning = (
+                            f"settings.paper 市场已改为 {target_symbol} / {target_timeframe}，"
+                            f"但当前有 {self._ledger.open_positions} 个持仓、{len(self._pending)} 个待成交信号，"
+                            f"模拟盘暂时保留 {cur_symbol} / {cur_timeframe}，平仓后自动跟随。"
+                        )
+                        LOGGER.warning(self._market_warning)
+                else:
+                    self._last_settings_market = new_paper_market
+                    self._market_follow_blocked = False
+                    self._market_warning = ""
+        self._save_state()
 
     @property
     def running(self) -> bool:
@@ -443,6 +528,8 @@ class PaperDesk:
         """Process any new bars. Safe to call manually (used by the tests)."""
         symbol = self._symbol_override or self.settings.paper.symbol or self.settings.trading.default_symbol
         timeframe = self._timeframe_override or self.settings.paper.timeframe or self.settings.trading.timeframe
+        self._tick_count += 1
+        self._refresh_spec(symbol)
         frame = self.data.candles(symbol, timeframe, limit=720)
         if frame is None or frame.empty:
             return
@@ -480,6 +567,7 @@ class PaperDesk:
             self._current_day = self._last_ts // MS_PER_DAY
             self._ledger.mark_to_market(float(closes[-1]))
             self._sync_state()
+            self._save_state()
             return
 
         # ``candles(limit=720)`` returns a rolling tail: once the window is
@@ -709,6 +797,7 @@ class PaperDesk:
             )
 
         self._last_ts = ts_list[-1]
+        self._save_state()
 
     def _record_bar_diag(
         self,
@@ -820,6 +909,202 @@ class PaperDesk:
         state.exposure = self._ledger.exposure
         self.risk.evaluate_account(state)
 
+    # ------------------------------------------------------- spec & persistence
+    def _refresh_spec(self, symbol: str, *, force: bool = False) -> None:
+        """Refresh exchange lot filters into ``self.risk.spec`` (best-effort).
+
+        Cached per symbol and only re-fetched every ``SPEC_REFRESH_TICKS`` ticks
+        (or on symbol switch with ``force=True``).  Mocks without ``spec()`` or
+        returning non-``InstrumentSpec`` values are ignored so unit-test sizing
+        is never perturbed by MagicMock attributes or network errors.
+        """
+        symbol = str(symbol or "").strip()
+        if not symbol:
+            return
+        last_fetch = self._spec_fetch_tick.get(symbol)
+        cached = self._spec_cache.get(symbol)
+        if (
+            not force
+            and cached is not None
+            and last_fetch is not None
+            and self._tick_count - last_fetch < SPEC_REFRESH_TICKS
+        ):
+            active: InstrumentSpec | None = cached
+        else:
+            active = None
+            getter = getattr(self.data, "spec", None)
+            if callable(getter):
+                try:
+                    candidate = getter(symbol)
+                except Exception as exc:  # noqa: BLE001 - spec fetch is best-effort
+                    LOGGER.debug("instrument spec fetch failed for %s: %s", symbol, exc)
+                    candidate = None
+                if isinstance(candidate, InstrumentSpec):
+                    self._spec_cache[symbol] = candidate
+                    self._spec_fetch_tick[symbol] = self._tick_count
+                    active = candidate
+            if active is None:
+                active = cached
+        if active is not None:
+            with self._lock:
+                self.risk.spec = active
+
+    def _state_to_dict(self) -> dict[str, Any]:
+        return {
+            "version": STATE_VERSION,
+            "saved_at": utc_now_ms(),
+            "ledger": {
+                "balance": self._ledger.balance,
+                "starting_equity": self._ledger.starting_equity,
+                "realized_pnl": self._ledger.realized_pnl,
+                "fees_paid": self._ledger.fees_paid,
+                "funding_paid": self._ledger.funding_paid,
+                "positions": [
+                    _position_to_state(position)
+                    for position in self._ledger.positions.values()
+                ],
+                "orders": [asdict(order) for order in self._ledger.orders[-STATE_MAX_ORDERS:]],
+                "trades": [asdict(trade) for trade in self._ledger.trades[-STATE_MAX_TRADES:]],
+                "equity_curve": list(self._ledger.equity_curve[-STATE_MAX_EQUITY:]),
+            },
+            "account": {
+                "day_start_equity": self._state.day_start_equity,
+                "peak_equity": self._state.peak_equity,
+                "kill_switch": bool(self._state.kill_switch),
+                "kill_reason": self._state.kill_reason,
+                "halt_kind": self._state.halt_kind,
+            },
+            "pending": [_signal_to_state(signal) for signal in self._pending],
+            "last_ts": self._last_ts,
+            "current_day": self._current_day,
+            "symbol_override": self._symbol_override,
+            "timeframe_override": self._timeframe_override,
+            "current_symbol": self._current_symbol,
+            "last_bar_diag": self._last_bar_diag,
+            "recent_bars": list(self._recent_bars[-DIAG_WINDOW_BARS:]),
+        }
+
+    def _save_state(self) -> None:
+        """Atomically write state to ``self._state_path`` (temp file + os.replace)."""
+        path = self._state_path
+        if path is None:
+            return
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with self._lock:
+                payload = self._state_to_dict()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001 - never stop trading on a disk error
+            LOGGER.warning("paper desk state save failed (%s): %s", path, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _restore_state(self) -> None:
+        """Restore a saved desk state; on any corruption start fresh and warn."""
+        path = self._state_path
+        if path is None:
+            return
+        try:
+            with self._lock:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("state root is not a JSON object")
+                if int(raw.get("version", -1)) != STATE_VERSION:
+                    raise ValueError(f"unsupported state version {raw.get('version')}")
+                ledger_data = raw.get("ledger") or {}
+                if not isinstance(ledger_data, dict):
+                    raise ValueError("ledger section is not an object")
+                positions: dict[str, Position] = {}
+                for item in ledger_data.get("positions") or []:
+                    pos = _position_from_state(item)
+                    positions[pos.id] = pos
+                orders = [_order_from_state(item) for item in (ledger_data.get("orders") or [])]
+                trades = [_trade_from_state(item) for item in (ledger_data.get("trades") or [])]
+                equity_curve = [
+                    dict(point)
+                    for point in (ledger_data.get("equity_curve") or [])
+                    if isinstance(point, dict)
+                ]
+                pending = [_PendingSignal(item) for item in (raw.get("pending") or [])]
+                account = raw.get("account") or {}
+                if not isinstance(account, dict):
+                    raise ValueError("account section is not an object")
+                last_ts = int(raw["last_ts"]) if raw.get("last_ts") is not None else None
+                current_day = (
+                    int(raw["current_day"])
+                    if raw.get("current_day") is not None
+                    else (last_ts // MS_PER_DAY if last_ts is not None else None)
+                )
+
+                ledger = self._fresh_ledger()
+                ledger.balance = _finite(ledger_data.get("balance"), ledger.balance)
+                ledger.realized_pnl = _finite(ledger_data.get("realized_pnl"))
+                ledger.fees_paid = _finite(ledger_data.get("fees_paid"))
+                ledger.funding_paid = _finite(ledger_data.get("funding_paid"))
+                ledger.positions = positions
+                ledger.orders = orders
+                ledger.trades = trades
+                ledger.equity_curve = equity_curve
+                pos_max, ord_max = _parse_state_ids(
+                    [p.id for p in positions.values()]
+                    + [o.id for o in orders]
+                    + [t.id for t in trades]
+                    + [str(o.position_id or "") for o in orders]
+                )
+                ledger._ids = itertools.count(max(pos_max, ord_max) + 1)
+
+                self._ledger = ledger
+                day_start = _finite(account.get("day_start_equity"), ledger.equity)
+                self._state = AccountState(
+                    balance=ledger.balance,
+                    equity=ledger.equity,
+                    peak_equity=max(
+                        _finite(account.get("peak_equity"), ledger.equity), ledger.equity
+                    ),
+                    day_start_equity=day_start if day_start > 0 else ledger.equity,
+                    kill_switch=bool(account.get("kill_switch", False)),
+                    kill_reason=str(account.get("kill_reason", "") or ""),
+                    halt_kind=str(account.get("halt_kind", "") or ""),
+                )
+                self._pending = pending
+                self._last_ts = last_ts
+                self._current_day = current_day
+                if raw.get("symbol_override"):
+                    self._symbol_override = str(raw["symbol_override"])
+                if raw.get("timeframe_override"):
+                    self._timeframe_override = str(raw["timeframe_override"])
+                self._current_symbol = str(
+                    raw.get("current_symbol")
+                    or self._symbol_override
+                    or self._current_symbol
+                )
+                last_bar_diag = raw.get("last_bar_diag")
+                self._last_bar_diag = dict(last_bar_diag) if isinstance(last_bar_diag, dict) else None
+                self._recent_bars = [
+                    dict(bar)
+                    for bar in (raw.get("recent_bars") or [])
+                    if isinstance(bar, dict)
+                ][-DIAG_WINDOW_BARS:]
+                self._analysis_cache = None
+                self._sync_state()
+            LOGGER.info(
+                "paper desk restored state from %s (positions=%d, trades=%d, last_ts=%s)",
+                path,
+                len(positions),
+                len(trades),
+                self._last_ts,
+            )
+        except Exception as exc:  # noqa: BLE001 - corrupt state must never block startup
+            message = (
+                f"模拟盘持久化状态文件损坏或不可读，已忽略并保留全新初始账户（{path.name}: {exc}）。"
+            )
+            LOGGER.warning(message)
+            self._extra_warnings.append(message)
+
     # ------------------------------------------------------------- reporting
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         with self._lock:
@@ -852,6 +1137,11 @@ class PaperDesk:
                     f"最近 {len(self._recent_bars)} 根已收盘 K 线（{configured_timeframe}）"
                     "引擎没有产出任何信号（置信度/盈亏比/形态门槛未满足）。"
                 )
+            if self._market_follow_blocked and self._market_warning:
+                warnings.append(self._market_warning)
+            for extra in self._extra_warnings:
+                if extra not in warnings:
+                    warnings.append(extra)
             positions = [
                 {
                     "id": position.id,
