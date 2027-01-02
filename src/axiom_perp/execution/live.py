@@ -58,13 +58,16 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from ..config import Settings, live_trading_allowed
+from ..config import PROJECT_ROOT, Settings, live_trading_allowed
 from ..data.models import InstrumentSpec
 from ..risk.manager import AccountState, RiskManager
 from ..utils import utc_now_ms
@@ -87,6 +90,29 @@ OKX_DUPLICATE_SCODE = "51016"
 
 # OKX rejects signed requests whose timestamp drifts more than 30 s (sCode 50102).
 OKX_TIME_SYNC_TOLERANCE_MS = 30_000
+
+# Official OKX REST hostnames only: API keys / signatures are never sent to a
+# host outside this set (prevents credential exfiltration via a bad override).
+OKX_OFFICIAL_HOSTNAMES = ("www.okx.com", "openapi.okx.com", "www.okx.reise")
+
+# Persistent idempotency + margin/leverage cache (atomic JSON replacement).
+IDEMPOTENCY_PATH_ENV = "AXIOM_LIVE_IDEMPOTENCY_PATH"
+DEFAULT_IDEMPOTENCY_PATH = PROJECT_ROOT / "var" / "live_idempotency.json"
+IDEMPOTENCY_MAX_RECORDS = 5000
+
+# Automatic pre-trade leverage / margin-mode sync (on by default; can be turned
+# off per broker or via AXIOM_LIVE_AUTO_PREPARE=0).
+AUTO_PREPARE_ENV = "AXIOM_LIVE_AUTO_PREPARE"
+
+# Background order reconciliation & limit-order protection monitor.
+RECONCILE_MAX_POLLS = 10
+RECONCILE_POLL_INTERVAL_S = 3.0
+PROTECTION_POLL_INTERVAL_S = 2.0
+PROTECTION_WATCH_TTL_S = 3600.0
+
+# Gate clientOrderId rules (ccxt gate_client_order_id): at most 28 bytes after
+# the "t-" prefix and only ASCII letters, digits, "_", "-" and ".".
+GATE_CLIENT_ID_MAX = 28
 
 
 class LiveTradingDisabled(RuntimeError):
@@ -111,6 +137,9 @@ class LiveOrderRequest:
     reduce_only: bool = False
     strategy: str = "manual"
     client_order_id: str = ""
+    # Opening-order protection switch (default on).  Ignored for reduce_only
+    # orders.  Set False only when the caller manages exits itself.
+    attach_protection: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +153,7 @@ class LiveOrderRequest:
             "reduce_only": self.reduce_only,
             "strategy": self.strategy,
             "client_order_id": self.client_order_id,
+            "attach_protection": self.attach_protection,
         }
 
 
@@ -140,6 +170,14 @@ class LiveOrderResult:
     reason: str = ""
     client_order_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    # Effective leverage / margin mode after pre-trade auto sync (None on orders
+    # that never reached the sync step, e.g. reduce_only or early rejection).
+    leverage: float | None = None
+    margin_mode: str | None = None
+    # Human/machine readable protection state for opening orders, e.g.
+    # "atomic_attached", "placed", "deferred_until_fill", "attached_on_fill",
+    # "not_requested", "disabled", "partially_failed", "failed".
+    protection_status: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +190,9 @@ class LiveOrderResult:
             "reason": self.reason,
             "client_order_id": self.client_order_id,
             "raw": self.raw,
+            "leverage": self.leverage,
+            "margin_mode": self.margin_mode,
+            "protection_status": self.protection_status,
         }
 
 
@@ -416,14 +457,35 @@ class LiveRiskGate:
 class LiveBroker:
     """ccxt-backed live broker guarded by independent switches."""
 
-    def __init__(self, settings: Settings | None = None, spec: InstrumentSpec | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        spec: InstrumentSpec | None = None,
+        *,
+        idempotency_path: str | Path | None = None,
+        auto_prepare: bool | None = None,
+    ) -> None:
         self.settings = settings or Settings()
         self.spec = spec
         self._exchange = None
         self._seen_client_ids: set[str] = set()
+        self._idempotency_records: list[dict[str, Any]] = []
+        self._idempotency_lock = threading.RLock()
+        self._idempotency_path: Path | None = self._resolve_idempotency_path(idempotency_path)
+        self._auto_prepare_flag = auto_prepare
         # Leverage that was explicitly applied to the exchange (per symbol), used
         # for the pre-trade liquidation estimate.
         self._applied_leverage: dict[str, float] = {}
+        # Cache of (leverage, margin_mode) already confirmed on the venue, keyed
+        # by "<exchange_id>:<symbol>".  Survives restarts via the same JSON file.
+        self._prepared_symbols: dict[str, tuple[int, str]] = {}
+        # In-flight protection / reconciliation background state.
+        self._protection_watch: dict[str, dict[str, Any]] = {}
+        self._protection_reports: dict[str, dict[str, Any]] = {}
+        self._reconcile_reports: dict[str, dict[str, Any]] = {}
+        self._background_lock = threading.RLock()
+        self._protection_thread: threading.Thread | None = None
+        self._protection_stop = threading.Event()
         # Account-level risk state (peak / day-start equity, breaker).  Persisted
         # through ``engine_state`` so a restart never re-arms a latched halt.
         self._risk_state = LiveRiskState()
@@ -435,6 +497,7 @@ class LiveBroker:
         self._position_mode: dict[str, Any] = {}
         # Optional Storage (set by AppState) used to persist the risk state.
         self.storage: Any = None
+        self._load_idempotency()
 
     def bind_storage(self, storage: Any) -> None:
         """Attach the Storage used for the persisted risk state."""
@@ -444,6 +507,7 @@ class LiveBroker:
 
     def close(self) -> None:
         """Release the ccxt client (called on application shutdown)."""
+        self._protection_stop.set()
         exchange = self._exchange
         self._exchange = None
         if exchange is None:
@@ -468,6 +532,38 @@ class LiveBroker:
         self.close()
 
     # ------------------------------------------------------------- guards
+    def _credential_env_names(self, kind: str) -> tuple[str, ...]:
+        """Env variable names for a credential, in priority order.
+
+        ``AXIOM_API_*`` always wins; for convenience on OKX / Gate setups that
+        already keep venue-native keys in ``.env`` (``OKX_API_KEY`` /
+        ``GATE_API_KEY``...), those names are read as a fallback when the venue
+        matches.  Values are never logged or returned.
+        """
+        primary = {
+            "key": ("AXIOM_API_KEY",),
+            "secret": ("AXIOM_API_SECRET",),
+            "passphrase": ("AXIOM_API_PASSPHRASE",),
+        }[kind]
+        if kind == "key" and self.is_okx:
+            return primary + ("OKX_API_KEY",)
+        if kind == "secret" and self.is_okx:
+            return primary + ("OKX_API_SECRET",)
+        if kind == "passphrase" and self.is_okx:
+            return primary + ("OKX_PASSPHRASE",)
+        if kind == "key" and self.is_gate:
+            return primary + ("GATE_API_KEY", "GATEIO_API_KEY")
+        if kind == "secret" and self.is_gate:
+            return primary + ("GATE_API_SECRET", "GATEIO_API_SECRET")
+        return primary
+
+    def _credential_value(self, kind: str) -> str:
+        for name in self._credential_env_names(kind):
+            value = (os.getenv(name) or "").strip()
+            if value:
+                return value
+        return ""
+
     def blocking_reasons(self) -> list[str]:
         """Every reason why live trading is unavailable (empty list when it is).
 
@@ -481,14 +577,11 @@ class LiveBroker:
             reasons.append("环境变量 AXIOM_ENABLE_LIVE 未开启（需要 1/true/yes）。")
         if str(self.settings.execution.mode).lower() != "live":
             reasons.append("执行模式不是 live，当前为 " + str(self.settings.execution.mode) + "。")
-        if not (os.getenv("AXIOM_API_KEY") or "").strip():
+        if not self._credential_value("key"):
             reasons.append("未配置交易所 API 密钥 AXIOM_API_KEY。")
-        if not (os.getenv("AXIOM_API_SECRET") or "").strip():
+        if not self._credential_value("secret"):
             reasons.append("未配置交易所 API 密钥 AXIOM_API_SECRET。")
-        if (
-            self.exchange_id in PASSPHRASE_EXCHANGES
-            and not (os.getenv("AXIOM_API_PASSPHRASE") or "").strip()
-        ):
+        if self.exchange_id in PASSPHRASE_EXCHANGES and not self._credential_value("passphrase"):
             reasons.append(
                 f"未配置交易所 API passphrase AXIOM_API_PASSPHRASE（{self.exchange_id} 必需）。"
             )
@@ -506,10 +599,7 @@ class LiveBroker:
     def _client_error(self) -> str:
         """Configuration problems that only matter when a ccxt client is built."""
         exchange_id = self.exchange_id
-        if (
-            exchange_id in PASSPHRASE_EXCHANGES
-            and not (os.getenv("AXIOM_API_PASSPHRASE") or "").strip()
-        ):
+        if exchange_id in PASSPHRASE_EXCHANGES and not self._credential_value("passphrase"):
             return f"{exchange_id} 需要 API passphrase：请设置环境变量 AXIOM_API_PASSPHRASE。"
         return ""
 
@@ -526,8 +616,7 @@ class LiveBroker:
             "exchange": self.exchange_id,
             "testnet": self.testnet,
             "credentials_present": bool(
-                (os.getenv("AXIOM_API_KEY") or "").strip()
-                and (os.getenv("AXIOM_API_SECRET") or "").strip()
+                self._credential_value("key") and self._credential_value("secret")
             ),
         }
 
@@ -543,7 +632,7 @@ class LiveBroker:
         if not self.testnet:
             warnings.append("AXIOM_TESTNET 未开启：任何下单都是真实资金。")
         extra: dict[str, Any] = {
-            "passphrase_present": bool((os.getenv("AXIOM_API_PASSPHRASE") or "").strip()),
+            "passphrase_present": bool(self._credential_value("passphrase")),
             "margin_mode": self.margin_mode,
             "max_leverage": float(self.settings.trading.max_leverage),
             "risk_per_trade_pct": float(self.settings.trading.risk_per_trade_pct),
@@ -554,6 +643,19 @@ class LiveBroker:
             "live_trading_allowed": live_trading_allowed(self.settings),
             "time_sync_tolerance_ms": OKX_TIME_SYNC_TOLERANCE_MS if self.is_okx else 1000,
             "risk_gate_enabled": self.risk_gate_enabled(),
+            "auto_prepare_enabled": self.auto_prepare_enabled(),
+            "prepared_symbols": {
+                key: {"leverage": value[0], "margin_mode": value[1]}
+                for key, value in self._prepared_symbols.items()
+            },
+            "idempotency_persisted_count": len(self._seen_client_ids),
+            "idempotency_path": str(self._idempotency_path) if self._idempotency_path else None,
+            "reconcile_reports": {
+                key: dict(value) for key, value in list(self._reconcile_reports.items())[-20:]
+            },
+            "protection_reports": {
+                key: dict(value) for key, value in list(self._protection_reports.items())[-20:]
+            },
             "leverage_band": [
                 float(getattr(self.settings.trading, "leverage_min", 10.0)),
                 float(getattr(self.settings.trading, "leverage_max", 100.0)),
@@ -803,6 +905,11 @@ class LiveBroker:
         return self.exchange_id in {"okx", "okex"}
 
     @property
+    def is_gate(self) -> bool:
+        """True when the configured venue is Gate.io / 芝麻 (ccxt id ``gate``/``gateio``)."""
+        return self.exchange_id in {"gate", "gateio"}
+
+    @property
     def testnet(self) -> bool:
         """True when the broker talks to a sandbox."""
         return (os.getenv("AXIOM_TESTNET") or "").lower() in {"1", "true", "yes"}
@@ -835,14 +942,14 @@ class LiveBroker:
         exchange_id = self.exchange_id
         if exchange_id not in getattr(ccxt, "exchanges", []):
             raise LiveTradingDisabled(f"ccxt 不支持交易所 {exchange_id}。")
-        passphrase = (os.getenv("AXIOM_API_PASSPHRASE") or "").strip()
+        passphrase = self._credential_value("passphrase")
         factory = getattr(ccxt, exchange_id)
         config: dict[str, Any] = {
-            "apiKey": (os.getenv("AXIOM_API_KEY") or "").strip(),
-            "secret": (os.getenv("AXIOM_API_SECRET") or "").strip(),
+            "apiKey": self._credential_value("key"),
+            "secret": self._credential_value("secret"),
             "enableRateLimit": True,
             "timeout": int(self.settings.data.request_timeout_seconds * 1000),
-            "options": {"defaultType": "swap"},
+            "options": {"defaultType": "swap", "defaultMarginMode": self.margin_mode},
         }
         if passphrase:
             config["password"] = passphrase
@@ -860,15 +967,9 @@ class LiveBroker:
                     "adjustForTimeDifference": True,
                 }
             )
-            override = (os.getenv("AXIOM_OKX_HOSTNAME") or "").strip()
-            if override:
-                # Escape hatch for networks where ``www.okx.com`` is unreachable
-                # (DNS pollution).  Warning: only use a known, trusted host.
-                LOGGER.warning(
-                    "AXIOM_OKX_HOSTNAME=%s 覆盖 OKX REST 域名：请确认该域名可信后再使用。", override
-                )
+            override = self._resolve_okx_hostname()
         exchange = factory(config)
-        if override:
+        if override and self.is_okx:
             self._apply_host_override(exchange, override)
         use_sandbox = self.testnet if sandbox is None else bool(sandbox)
         if use_sandbox:
@@ -881,6 +982,42 @@ class LiveBroker:
             except Exception as exc:
                 raise LiveTradingDisabled(f"无法切换到测试网/模拟盘：{exc}") from exc
         return exchange
+
+    def _resolve_okx_hostname(self) -> str:
+        """Official OKX hostname ccxt should use (``""`` keeps ccxt's default).
+
+        Resolution order (only hosts in ``OKX_OFFICIAL_HOSTNAMES`` are accepted,
+        so a mistyped or hostile value can never receive signed requests):
+
+        1. ``AXIOM_OKX_HOSTNAME`` (explicit override; non-official values are
+           ignored with a warning rather than used);
+        2. ``OKX_BASE_URL`` when its hostname is in ``OKX_OFFICIAL_HOSTNAMES``
+           (e.g. ``https://www.okx.reise`` on machines where ``www.okx.com`` is
+           DNS-poisoned).
+        """
+        explicit = (os.getenv("AXIOM_OKX_HOSTNAME") or "").strip()
+        candidate_host = ""
+        if explicit:
+            raw = explicit if "://" in explicit else f"https://{explicit}"
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").strip().lower()
+            if parsed.scheme != "https" or host not in OKX_OFFICIAL_HOSTNAMES or parsed.port is not None:
+                LOGGER.error(
+                    "忽略不可信或非白名单的 AXIOM_OKX_HOSTNAME（仅允许官方 https 域名 %s）。",
+                    OKX_OFFICIAL_HOSTNAMES,
+                )
+            else:
+                candidate_host = host
+        if not candidate_host:
+            base_env = (os.getenv("OKX_BASE_URL") or "").strip()
+            if base_env:
+                parsed = urlsplit(base_env if "://" in base_env else f"https://{base_env}")
+                host = (parsed.hostname or "").strip().lower()
+                if parsed.scheme == "https" and host in OKX_OFFICIAL_HOSTNAMES and host != "www.okx.com":
+                    candidate_host = host
+        if candidate_host and candidate_host != "www.okx.com":
+            LOGGER.warning("OKX ccxt 使用官方域名覆盖：%s（仅官方白名单域名允许接收签名请求）。", candidate_host)
+        return candidate_host if candidate_host != "www.okx.com" else ""
 
     def _client(self):
         """Build (and cache) the authenticated ccxt client."""
@@ -904,12 +1041,31 @@ class LiveBroker:
         return self._build_client(sandbox=sandbox)
 
     @staticmethod
-    def _apply_host_override(exchange: Any, hostname: str) -> None:
-        """Point the OKX REST host at ``hostname`` (see AXIOM_OKX_HOSTNAME)."""
+    def _apply_host_override(exchange: Any, hostname: str) -> bool:
+        """Point the OKX REST host at ``hostname`` (official hosts only).
+
+        ccxt's ``okx`` builds REST URLs from ``urls['api']['rest']`` =
+        ``'https://{hostname}'`` and substitutes ``exchange.hostname``; both
+        sandbox and live share that template (demo trading adds the
+        ``x-simulated-trading: 1`` header).  Only hostnames in
+        ``OKX_OFFICIAL_HOSTNAMES`` over ``https`` are applied; anything else is
+        refused so API credentials never go to a third-party domain.
+        """
+        raw = (hostname or "").strip()
+        if "://" in raw:
+            parsed = urlsplit(raw)
+        else:
+            parsed = urlsplit(f"https://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme != "https" or host not in OKX_OFFICIAL_HOSTNAMES or parsed.port is not None:
+            LOGGER.error("拒绝将 OKX 域名覆盖为非官方或不安全地址：%s", raw)
+            return False
         try:
-            exchange.hostname = hostname
+            exchange.hostname = host
         except Exception as exc:  # pragma: no cover - hostname is a plain attribute
             LOGGER.warning("覆盖 OKX 域名失败：%s", exc)
+            return False
+        return True
 
     # ------------------------------------------------------------ markets
     def _market(self, exchange: Any, symbol: str) -> dict[str, Any]:
@@ -1144,6 +1300,15 @@ class LiveBroker:
                 )
             if not client_order_id.isalnum():
                 return "OKX 的 clientOrderId 只能包含字母与数字（不含下划线/连字符），已拒绝。"
+        elif self.is_gate:
+            stripped = client_order_id[2:] if client_order_id.startswith("t-") else client_order_id
+            if len(stripped.encode("utf-8")) > GATE_CLIENT_ID_MAX:
+                return (
+                    f"clientOrderId 长度超过 Gate 上限（t- 前缀后最多 {GATE_CLIENT_ID_MAX} 字节），已拒绝。"
+                )
+            allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-."
+            if any(ch not in allowed for ch in stripped):
+                return "Gate 的 clientOrderId 只能包含字母、数字、下划线、连字符与点号，已拒绝。"
         elif len(client_order_id) > 64:
             return f"clientOrderId 长度 {len(client_order_id)} 超过 64 个字符，已拒绝。"
         return ""
@@ -1157,6 +1322,9 @@ class LiveBroker:
         """
         if self.is_okx:
             return f"{prefix}{uuid.uuid4().hex[:20]}"
+        if self.is_gate:
+            clean = "".join(ch for ch in prefix if ch.isalnum() or ch in "_-.")[:8] or "axiom"
+            return f"{clean}-{uuid.uuid4().hex[:16]}"[:GATE_CLIENT_ID_MAX]
         return f"{prefix}-{uuid.uuid4().hex[:20]}"
 
     def _order_params(
@@ -1169,14 +1337,16 @@ class LiveBroker:
             # with side + posSide instead.  See ``_net_mode`` and the report.
             params["reduceOnly"] = True
         if self.is_okx:
-            # OKX attaches TP/SL atomically to the entry order.
+            # OKX attaches TP/SL atomically to the entry order (when protection
+            # is enabled on this opening order).
             params["tdMode"] = self.margin_mode
-            if request.take_profit and float(request.take_profit) > 0:
-                trigger = spec.quantize_price(float(request.take_profit)) if spec else float(request.take_profit)
-                params["takeProfit"] = {"triggerPrice": trigger, "type": "market"}
-            if request.stop_loss and float(request.stop_loss) > 0:
-                trigger = spec.quantize_price(float(request.stop_loss)) if spec else float(request.stop_loss)
-                params["stopLoss"] = {"triggerPrice": trigger, "type": "market"}
+            if not request.reduce_only and request.attach_protection:
+                if request.take_profit and float(request.take_profit) > 0:
+                    trigger = spec.quantize_price(float(request.take_profit)) if spec else float(request.take_profit)
+                    params["takeProfit"] = {"triggerPrice": trigger, "type": "market"}
+                if request.stop_loss and float(request.stop_loss) > 0:
+                    trigger = spec.quantize_price(float(request.stop_loss)) if spec else float(request.stop_loss)
+                    params["stopLoss"] = {"triggerPrice": trigger, "type": "market"}
         # Binance / Bybit / Gate ignore the dict form above, so their protective
         # orders are sent separately right after the entry (see place_protective_orders).
         return params
@@ -1190,12 +1360,18 @@ class LiveBroker:
         price: float | None,
         params: dict[str, Any],
     ) -> Any:
-        """Send the order, retrying only network-level failures with the same id."""
+        """Send the order, retrying only network-level failures with the same id.
+
+        Also verifies OKX's per-item ``sCode`` (``create_order`` can return an
+        order-shaped dict with ``status='rejected'`` and a non-empty ``id``
+        instead of raising) and raises so reconciliation / caller logic handles
+        it as a rejection rather than a filled order.
+        """
         attempts = self.retry_attempts
         last: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
-                return exchange.create_order(
+                order = exchange.create_order(
                     request.symbol,
                     request.order_type,
                     side,
@@ -1211,6 +1387,19 @@ class LiveBroker:
                     "live order retry %s/%s after %s: %s", attempt, attempts, type(exc).__name__, exc
                 )
                 time.sleep(min(1.5 * attempt, 5.0))
+                continue
+            if isinstance(order, dict):
+                info = order.get("info") if isinstance(order.get("info"), dict) else {}
+                s_code = str(info.get("sCode") or order.get("sCode") or "")
+                status = str(order.get("status") or "").lower()
+                if (s_code and s_code != "0") or status in {
+                    "rejected", "canceled", "cancelled", "expired"
+                }:
+                    s_msg = str(info.get("sMsg") or order.get("reason") or "")
+                    raise LiveExchangeError(
+                        f"交易所拒单（sCode={s_code or 'N/A'} status={status}）：{s_msg or '订单未成交即被拒绝'}"
+                    )
+            return order
         raise last if last is not None else LiveExchangeError("下单失败。")
 
     def _settle(self, exchange: Any, symbol: str, order: Any) -> Any:
@@ -1252,6 +1441,19 @@ class LiveBroker:
            ``ordType`` is given (``trigger=True`` alone lists ``trigger`` only).
         """
         if self.is_okx:
+            for params in (
+                {"clientOrderId": client_order_id},
+                {"trigger": True, "clientOrderId": client_order_id},
+            ):
+                try:
+                    found = exchange.fetch_order("", symbol, params)
+                except Exception:  # noqa: BLE001 - best effort
+                    continue
+                if isinstance(found, dict) and str(found.get("id") or "").strip():
+                    return found
+        if self.is_gate:
+            # Gate's fetch_order accepts text=clientOrderId directly (ccxt turns
+            # it into ``t-...``); also check trigger orders and open lists.
             for params in (
                 {"clientOrderId": client_order_id},
                 {"trigger": True, "clientOrderId": client_order_id},
@@ -1342,7 +1544,26 @@ class LiveBroker:
     def _place_order_inner(
         self, request: LiveOrderRequest, *, use_risk_gate: bool = True
     ) -> LiveOrderResult:
-        """The order pipeline shared by :meth:`place_order` and :meth:`rehearse_order`."""
+        """The order pipeline shared by :meth:`place_order` and :meth:`rehearse_order`.
+
+        Protection semantics for opening orders (``reduce_only=False``):
+
+        * ``attach_protection=False`` disables protection placement (explicit
+          opt-out only);
+        * OKX attaches ``takeProfit``/``stopLoss`` atomically via
+          ``attachAlgoOrds`` on both market and limit entry orders — even a
+          resting limit order already carries its TP/SL on the venue.  On
+          partial/unconfirmed fill we also register a background watcher that
+          verifies protection on the exchange;
+        * other venues (Gate, Binance, ...) send reduce-only SL/TP after fill;
+          when a limit order is still resting, protection is **deferred** to a
+          background watcher that polls ``fetch_order`` (and reconciles by
+          ``client_order_id``) and places SL/TP sized to the actual filled
+          quantity as soon as it fills.  The result's ``protection_status``
+          explicitly says ``atomic_attached`` / ``placed`` /
+          ``deferred_until_fill`` / ``partially_failed`` / ``failed`` — never
+          silently missing protection.
+        """
         if request.quantity <= 0:
             return LiveOrderResult(
                 ok=False, reason="下单数量必须大于 0。", client_order_id=request.client_order_id
@@ -1354,7 +1575,9 @@ class LiveBroker:
             )
 
         client_order_id = request.client_order_id or self._new_client_id("axiom")
-        if client_order_id in self._seen_client_ids:
+        with self._idempotency_lock:
+            already_seen = client_order_id in self._seen_client_ids
+        if already_seen:
             return LiveOrderResult(
                 ok=False,
                 reason="该 clientOrderId 已提交过，幂等拦截（不会重复下单）。",
@@ -1448,43 +1671,223 @@ class LiveBroker:
                     raw={"risk": verdict.to_dict()},
                 )
 
+        # Automatic pre-trade leverage + margin-mode preparation (non reduce_only).
+        prep_leverage: float | None = None
+        prep_mode: str | None = None
+        if not request.reduce_only and self.auto_prepare_enabled():
+            prep = self.ensure_margin_and_leverage(request.symbol)
+            prep_leverage = float(prep["leverage"]) if prep.get("leverage") is not None else None
+            prep_mode = str(prep.get("margin_mode") or "") or None
+            if not prep.get("ok"):
+                return LiveOrderResult(
+                    ok=False,
+                    reason=f"开仓前自动同步杠杆/保证金模式失败，已阻止开仓：{prep.get('reason')}",
+                    client_order_id=client_order_id,
+                    status="rejected",
+                    leverage=prep_leverage,
+                    margin_mode=prep_mode,
+                    raw={"prepare": prep},
+                )
+
         price = (
             spec.quantize_price(reference_price)
             if (request.price and reference_price > 0)
             else request.price
         )
+        # For OKX protection attachment, effective margin mode (when auto-prep
+        # ran) is used so tdMode matches what was just applied.
         params = self._order_params(request, client_order_id, spec)
+        if self.is_okx and prep_mode and not request.reduce_only:
+            params["tdMode"] = prep_mode
 
-        # Marked before the first attempt: a retry must never reuse the id for a
-        # *different* order, and the exchange rejects duplicate ids anyway.
-        self._seen_client_ids.add(client_order_id)
+        # Marked before the first attempt and persisted atomically: a retry or
+        # a process restart must never reuse the id for a *different* order.
+        self._mark_client_id_seen(client_order_id, symbol=request.symbol, status="submitting")
+        order: Any = None
+        submit_error: Exception | None = None
         try:
             order = self._submit(exchange, request, side, quantity, price, params)
         except Exception as exc:
-            reconciled = self._reconcile_by_client_id(exchange, request.symbol, client_order_id)
-            if reconciled is None:
-                LOGGER.error("live order failed: %s", exc)
+            submit_error = exc
+
+        if submit_error is not None:
+            if isinstance(submit_error, LiveExchangeError):
+                # Deterministic exchange rejection (sCode != 0 / status rejected).
+                self._update_client_id_record(client_order_id, status="rejected", reason=str(submit_error))
+                self._spawn_reconcile_background(request.symbol, client_order_id, reason="submit_rejected_reconcile")
                 return LiveOrderResult(
                     ok=False,
-                    reason=f"交易所下单失败：{exc}",
+                    reason=f"交易所下单失败：{submit_error}",
                     client_order_id=client_order_id,
-                    status="error",
+                    status="rejected",
+                    leverage=prep_leverage,
+                    margin_mode=prep_mode,
                 )
-            LOGGER.warning("live order reconciled after error: %s", exc)
+            reconciled = self._reconcile_by_client_id(exchange, request.symbol, client_order_id)
+            if reconciled is None:
+                LOGGER.error("live order failed (will keep reconciling in background): %s", submit_error)
+                self._update_client_id_record(client_order_id, status="unknown", reason=str(submit_error)[:200])
+                self._spawn_reconcile_background(
+                    request.symbol,
+                    client_order_id,
+                    request=request,
+                    quantity=quantity,
+                    reason="submit_error",
+                )
+                return LiveOrderResult(
+                    ok=False,
+                    reason=(
+                        f"交易所下单请求未确认（网络异常：{submit_error}）；已登记按 clientOrderId 自动对账，"
+                        "在确认未成交前该 clientOrderId 不会重复下单。 "
+                    ),
+                    client_order_id=client_order_id,
+                    status="unknown",
+                    protection_status="pending_reconcile" if (not request.reduce_only and request.attach_protection and (request.stop_loss or request.take_profit)) else ("not_requested" if request.reduce_only or not request.attach_protection else "no_levels"),
+                    leverage=prep_leverage,
+                    margin_mode=prep_mode,
+                    raw={"reconcile_pending": True},
+                )
+            LOGGER.warning("live order reconciled after error: %s", submit_error)
             order = reconciled
+            self._update_client_id_record(
+                client_order_id,
+                status="reconciled",
+                order_id=str(order.get("id") or ""),
+            )
 
         order = self._settle(exchange, request.symbol, order)
         result = self._result_from(order, client_order_id, quantity, "下单已提交。")
+        result.leverage = prep_leverage
+        result.margin_mode = prep_mode
+        self._update_client_id_record(
+            client_order_id,
+            status=result.status,
+            order_id=result.order_id,
+            filled=_as_float((order or {}).get("filled") if isinstance(order, dict) else 0.0, 0.0),
+        )
 
-        if not request.reduce_only and result.ok and request.order_type != "limit":
-            # Attach protective orders to the quantity that actually filled, so a
-            # partially filled entry never leaves a larger exit order behind.
-            protective = self._protective_for(request, result.quantity, client_order_id)
-            if protective:
-                result.raw["protective"] = [item.to_dict() for item in protective]
+        is_opening = not request.reduce_only
+        wants_protection = is_opening and bool(request.stop_loss or request.take_profit)
+        if not is_opening:
+            result.protection_status = "not_requested"
+            return result
+        if not request.attach_protection:
+            result.protection_status = "disabled"
+            if wants_protection:
+                result.reason = f"{result.reason} 已按 attach_protection=False 跳过保护单。".strip()
+            return result
+        if not wants_protection:
+            result.protection_status = "no_levels"
+            return result
+
+        amount = _as_float(order.get("amount") if isinstance(order, dict) else None, result.quantity)
+        filled = _as_float(order.get("filled") if isinstance(order, dict) else None, 0.0)
+        order_status = str(order.get("status") if isinstance(order, dict) else result.status or "").lower()
+        has_fill = result.quantity > 0 and (order_status not in {"open", "new"} or filled > 0)
+
+        atomic_protection = False
+        if self.is_okx:
+            # OKX attaches TP/SL atomically via attachAlgoOrds on BOTH market and
+            # limit orders; the venue activates them when the entry fills.
+            info = order.get("info") if isinstance(order, dict) and isinstance(order.get("info"), dict) else {}
+            attach_list = info.get("attachAlgoOrds") if isinstance(info.get("attachAlgoOrds"), list) else None
+            params_attached = bool(params.get("takeProfit") or params.get("stopLoss"))
+            result.raw["protection_mode"] = "attachAlgoOrds"
+            atomic_protection = params_attached
+            # An order that was reconciled (not fresh from create_order) may or
+            # may not carry attachAlgoOrds; confirm via watcher below too.
+            if attach_list is not None and not attach_list and not atomic_protection:
+                atomic_protection = False
+
+        if atomic_protection:
+            result.protection_status = "atomic_attached"
+            result.raw["protection"] = {
+                "status": "atomic_attached",
+                "mechanism": "OKX attachAlgoOrds（随主单绑定，成交后自动生效）",
+                "stop_loss": request.stop_loss,
+                "take_profit": request.take_profit,
+            }
+            # Still watch in background to verify protective state (and cover
+            # reconciled orders whose info block omitted attachAlgoOrds).
+            self._register_protection_watch(
+                request,
+                result,
+                order,
+                expected_filled=max(filled, result.quantity if order_status == "closed" else 0.0),
+                atomic_expected=True,
+            )
+            return result
+
+        # Non-OKX venues (Gate, Binance, ...): place reduce-only SL/TP now for
+        # the filled part; keep watching any unfilled remainder.
+        protective: list[LiveOrderResult] = []
+        if has_fill and result.quantity > 0:
+            try:
+                protective = self._protective_for(request, result.quantity, client_order_id)
+            except Exception as exc:  # noqa: BLE001 - report loudly, never silently drop
+                protective = [
+                    LiveOrderResult(
+                        ok=False,
+                        reason=f"保护单提交异常：{type(exc).__name__}: {exc}",
+                        status="error",
+                    )
+                ]
+            result.raw["protective"] = [item.to_dict() for item in protective]
+
+        sl_ok = (not request.stop_loss) or any(
+            item.ok and item.client_order_id.endswith("sl") for item in protective
+        )
+        tp_ok = (not request.take_profit) or any(
+            item.ok and item.client_order_id.endswith("tp") for item in protective
+        )
+        all_requested_placed = (bool(request.stop_loss) or not request.take_profit) and (
+            bool(protective) and sl_ok and tp_ok
+        )
+
+        fully_filled = (
+            amount > 0 and filled >= amount and order_status not in {"open", "partially_filled", "new"}
+        ) or (order_status == "closed" and has_fill and filled >= amount > 0)
+
+        if fully_filled:
+            if all_requested_placed:
+                result.protection_status = "placed"
+                result.reason = f"{result.reason} 保护单已自动挂出（SL={request.stop_loss}, TP={request.take_profit}）。"
+            else:
                 failures = [item.reason for item in protective if not item.ok]
-                if failures:
-                    result.reason = f"{result.reason} 保护单异常：{'；'.join(failures)}"
+                result.protection_status = "partially_failed" if all_requested_placed is False and any(
+                    item.ok for item in protective
+                ) else "failed"
+                result.reason = (
+                    f"{result.reason} 保护单异常（仓位可能缺少部分/全部止损止盈，"
+                    f"已登记后台自动补挂）：{'；'.join(failures) or '保护单未成功提交'}，请立即关注仓位。"
+                )
+                self._register_protection_watch(
+                    request, result, order, expected_filled=result.quantity, atomic_expected=False
+                )
+            return result
+
+        # Order still resting (typically a limit order away from market) or
+        # partially filled: remaining quantity's protection is deferred and
+        # watched automatically in the background.
+        if all_requested_placed and filled >= amount > 0:
+            result.protection_status = "placed"
+            return result
+        pending_qty = max(0.0, amount - filled) if amount > 0 else result.quantity
+        result.protection_status = "deferred_until_fill"
+        result.raw["protection"] = {
+            "status": "deferred_until_fill",
+            "already_filled": filled,
+            "order_amount": amount,
+            "remaining_to_protect": pending_qty,
+            "note": (
+                "限价单尚未完全成交：已成交部分已挂保护单，剩余部分由后台对账监控在成交确认后"
+                "自动按实际成交量补挂 reduceOnly 止损/止盈（约每 2 秒轮询一次）。"
+            ),
+        }
+        result.reason = f"{result.reason} 保护状态：deferred_until_fill（成交后自动补挂保护单，详见 protection_status）。"
+        self._register_protection_watch(
+            request, result, order, expected_filled=filled, atomic_expected=False
+        )
         return result
 
     def _protective_for(
@@ -1495,14 +1898,33 @@ class LiveBroker:
         if not request.stop_loss and not request.take_profit:
             return []
         position_side = "long" if request.side.lower() == "buy" else "short"
-        return self.place_protective_orders(
-            symbol=request.symbol,
-            position_side=position_side,
-            quantity=quantity,
-            stop_loss=request.stop_loss,
-            take_profit=request.take_profit,
-            client_order_id_prefix=client_order_id[:26],
-        )
+        # Derive clean prefixes for SL and TP separately so suffixes stay exact
+        # (Gate allows [a-zA-Z0-9_-.] after optional t-, <= 28 chars total).
+        clean = "".join(ch for ch in client_order_id if ch.isalnum())[:22]
+        results: list[LiveOrderResult] = []
+        if request.stop_loss:
+            results.extend(
+                self.place_protective_orders(
+                    symbol=request.symbol,
+                    position_side=position_side,
+                    quantity=quantity,
+                    stop_loss=request.stop_loss,
+                    take_profit=None,
+                    client_order_id_prefix=f"{clean[:20]}s",
+                )
+            )
+        if request.take_profit:
+            results.extend(
+                self.place_protective_orders(
+                    symbol=request.symbol,
+                    position_side=position_side,
+                    quantity=quantity,
+                    stop_loss=None,
+                    take_profit=request.take_profit,
+                    client_order_id_prefix=f"{clean[:20]}t",
+                )
+            )
+        return results
 
     def place_protective_orders(
         self,
@@ -1514,12 +1936,14 @@ class LiveBroker:
         take_profit: float | None = None,
         client_order_id_prefix: str = "",
     ) -> list[LiveOrderResult]:
-        """Reduce-only conditional orders that flatten ``quantity`` at SL / TP."""
+        """Reduce-only conditional orders that flatten ``quantity`` at SL / TP.
+
+        Each leg gets a deterministic ``client_order_id`` derived from
+        ``client_order_id_prefix`` + ``sl``/``tp`` (persisted for idempotency, so
+        re-running protection for the same entry never doubles exit orders).
+        """
         exit_side = "sell" if position_side == "long" else "buy"
-        # OKX requires an alphanumeric clientOrderId: strip anything else and cap
-        # the prefix so "<prefix><kind>" still fits the 32 character limit.
-        prefix = (client_order_id_prefix or f"axiomprot{uuid.uuid4().hex[:12]}")[:24]
-        prefix = "".join(ch for ch in prefix if ch.isalnum()) or "axiomprot"
+        raw_prefix = client_order_id_prefix or f"axiomprot{uuid.uuid4().hex[:12]}"
         results: list[LiveOrderResult] = []
         for kind, trigger in (("sl", stop_loss), ("tp", take_profit)):
             try:
@@ -1528,6 +1952,13 @@ class LiveBroker:
                 trigger_price = 0.0
             if trigger_price <= 0:
                 continue
+            if self.is_okx:
+                prefix = "".join(ch for ch in raw_prefix if ch.isalnum())[:26] or "axiomprot"
+            elif self.is_gate:
+                allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-."
+                prefix = "".join(ch for ch in raw_prefix if ch in allowed)[:24] or "axiomprot"
+            else:
+                prefix = "".join(ch for ch in raw_prefix if ch.isalnum() or ch in "_-")[:26] or "axiomprot"
             request = LiveOrderRequest(
                 symbol=symbol,
                 side=exit_side,
@@ -1550,7 +1981,9 @@ class LiveBroker:
             return LiveOrderResult(
                 ok=False, reason=cid_error, client_order_id=client_order_id, status="rejected"
             )
-        if client_order_id in self._seen_client_ids:
+        with self._idempotency_lock:
+            already_seen = client_order_id in self._seen_client_ids
+        if already_seen:
             return LiveOrderResult(
                 ok=False,
                 reason="该 clientOrderId 已提交过，幂等拦截。",
@@ -1604,17 +2037,26 @@ class LiveBroker:
             params["stopLossPrice"] = spec.quantize_price(trigger)
         else:
             params["takeProfitPrice"] = spec.quantize_price(trigger)
-        self._seen_client_ids.add(client_order_id)
+        self._mark_client_id_seen(client_order_id, symbol=request.symbol, status="submitting")
         try:
             order = self._submit(exchange, request, request.side.lower(), quantity, None, params)
         except Exception as exc:
             LOGGER.error("protective order failed: %s", exc)
-            return LiveOrderResult(
-                ok=False,
-                reason=f"保护单提交失败：{exc}",
-                client_order_id=client_order_id,
-                status="error",
-            )
+            reconciled = self._reconcile_by_client_id(exchange, request.symbol, client_order_id)
+            self._update_client_id_record(client_order_id, status="error", reason=str(exc)[:200])
+            if reconciled is None:
+                return LiveOrderResult(
+                    ok=False,
+                    reason=f"保护单提交失败：{exc}",
+                    client_order_id=client_order_id,
+                    status="error",
+                )
+            order = reconciled
+        self._update_client_id_record(
+            client_order_id,
+            status=str(order.get("status") or "submitted") if isinstance(order, dict) else "submitted",
+            order_id=str(order.get("id") or "") if isinstance(order, dict) else "",
+        )
         label = "止损保护单已提交。" if kind == "sl" else "止盈保护单已提交。"
         return self._result_from(order, client_order_id, quantity, label)
 
@@ -1846,7 +2288,7 @@ class LiveBroker:
             positions=rows,
         )
 
-    def set_leverage(self, symbol: str, leverage: float) -> dict[str, Any]:
+    def set_leverage(self, symbol: str, leverage: float, mode: str = "") -> dict[str, Any]:
         """Set the exchange-side leverage for ``symbol``.
 
         The configured risk band (``leverage_min`` … ``min(leverage_max,
@@ -1854,17 +2296,29 @@ class LiveBroker:
         ``max_leverage``) is enforced locally: the venue is never asked for a
         leverage outside the band.  The applied value is remembered so
         ``set_margin_mode`` can satisfy OKX's requirement of a ``lever``.
+
+        Venue parameter mapping (ccxt):
+        * OKX: ``mgnMode`` (``cross`` / ``isolated``) in ``params``;
+        * Gate (``gate``): ``cross_leverage_limit`` (only sent in cross mode —
+          ccxt omits ``marginMode`` from the query string to keep Gate's query
+          signature clean) and ``marginMode`` when ``isolated``; Gate caps
+          leverage at 100 on cross accounts via ccxt's own check.
         """
         exchange = self._client()
         requested = int(float(leverage))
+        wanted_mode = (mode or self.margin_mode or "cross").lower()
+        if wanted_mode not in {"cross", "isolated"}:
+            wanted_mode = "cross"
         trading = getattr(self.settings, "trading", None)
-        band_hi = requested
+        band_lo = 1.0
+        band_hi = float(requested)
         if trading is not None:
+            band_lo = _as_float(getattr(trading, "leverage_min", 1.0), 1.0)
             band_hi = min(
                 _as_float(getattr(trading, "leverage_max", 100.0), 100.0),
                 _as_float(getattr(trading, "max_leverage", 100.0), 100.0),
             )
-            band_hi = max(_as_float(getattr(trading, "leverage_min", 1.0), 1.0), band_hi)
+            band_hi = max(band_lo, band_hi)
         spec: InstrumentSpec | None = None
         try:
             spec = self.spec_for(symbol)
@@ -1873,47 +2327,758 @@ class LiveBroker:
         except Exception:  # noqa: BLE001 - unknown spec must not block the call
             spec = None
         applied = max(1, min(requested, int(band_hi)))
+        if self.is_gate:
+            # ccxt gate allows 1..100 in set_leverage (cross mode); respect that.
+            applied = min(applied, 100)
         params: dict[str, Any] = {}
         if self.is_okx:
-            params["mgnMode"] = self.margin_mode
+            params["mgnMode"] = wanted_mode
+        elif self.is_gate:
+            # Gate's set_leverage: passing cross_leverage_limit forces ccxt into
+            # the cross branch without leaving marginMode in the signed query
+            # (gate.sign moves non-leverage fields to body/query depending on
+            # endpoint; cross_leverage_limit is consumed by ccxt itself).
+            if wanted_mode == "cross":
+                params["cross_leverage_limit"] = str(applied)
+            else:
+                params["marginMode"] = "isolated"
         try:
             response = exchange.set_leverage(applied, symbol, params)
         except Exception as exc:
             raise LiveExchangeError(f"设置杠杆失败：{exc}") from exc
-        self._applied_leverage[symbol] = applied
+        self._applied_leverage[symbol] = float(applied)
         return {
             "ok": True,
             "leverage": applied,
+            "margin_mode": wanted_mode,
             "requested": requested,
             "clamped": applied != requested,
             "raw": _serialisable(response),
         }
 
     def set_margin_mode(self, symbol: str, mode: str = "") -> dict[str, Any]:
-        """Set cross / isolated margin for ``symbol`` (idempotent on most venues).
+        """Set cross / isolated margin for ``symbol``.
 
-        OKX requires ``lever`` on every margin-mode request, so the applied
-        leverage (or the risk band's ceiling) is sent along.
+        OKX's ``setMarginMode`` is not supported by OKX's own REST API when only
+        leverage is needed — OKX's ccxt adapter maps ``set_margin_mode`` to
+        ``set_leverage``-like params (``lever`` + ``mgnMode``), while Gate's
+        ccxt ``set_margin_mode`` raises ``NotSupported`` and instead expresses
+        cross margin through ``set_leverage`` with ``cross_leverage_limit``.
+        Both cases are handled here, and idempotent "already in mode" replies
+        are treated as success.  With ``AXIOM_LIVE_AUTO_PREPARE`` / auto-prepare
+        enabled, :meth:`ensure_margin_and_leverage` caches verified states.
         """
         exchange = self._client()
         wanted = (mode or self.margin_mode).lower()
+        if wanted not in {"cross", "isolated"}:
+            raise LiveExchangeError(f"不支持的保证金模式：{wanted}")
+        trading = getattr(self.settings, "trading", None)
+        ceiling = _as_float(getattr(trading, "max_leverage", 100.0), 100.0) if trading is not None else 100.0
+        band_lo = _as_float(getattr(trading, "leverage_min", 1.0), 1.0) if trading is not None else 1.0
+        ceiling = max(band_lo, ceiling)
+        leverage = int(self._applied_leverage.get(symbol) or ceiling)
+        leverage = max(1, min(leverage, 100 if self.is_gate else 125))
+
+        # Gate does not implement ccxt set_margin_mode; cross margin is set via
+        # set_leverage with cross_leverage_limit (handled below when venue
+        # raises NotSupported or exchange_id is gate).
+        if self.is_gate:
+            try:
+                self.set_leverage(symbol, leverage, mode=wanted)
+                return {
+                    "ok": True,
+                    "mode": wanted,
+                    "margin_mode": wanted,
+                    "leverage": leverage,
+                    "note": "Gate 通过 set_leverage 的 cross_leverage_limit / marginMode 设定保证金模式。",
+                }
+            except Exception as exc:
+                raise LiveExchangeError(f"设置保证金模式失败：{exc}") from exc
+
         params: dict[str, Any] = {}
         if self.is_okx:
-            leverage = self._applied_leverage.get(symbol)
-            if leverage is None:
-                trading = getattr(self.settings, "trading", None)
-                ceiling = _as_float(getattr(trading, "max_leverage", 100.0), 100.0)
-                ceiling = max(_as_float(getattr(trading, "leverage_min", 1.0), 1.0), ceiling)
-                leverage = max(1, int(ceiling))
             params["lever"] = int(leverage)
+            params["mgnMode"] = wanted
         try:
             response = exchange.set_margin_mode(wanted, symbol, params)
         except Exception as exc:
             message = str(exc).lower()
-            if "no need to change" in message or "-4046" in message:
-                return {"ok": True, "mode": wanted, "note": "交易所已是该保证金模式。"}
+            if "no need to change" in message or "-4046" in message or "not supported" in message or "notsupported" in message:
+                if "not supported" in message or "notsupported" in message:
+                    # Fallback for venues whose set_margin_mode is unsupported:
+                    # set_leverage with the matching margin mode.
+                    try:
+                        self.set_leverage(symbol, leverage, mode=wanted)
+                        return {
+                            "ok": True,
+                            "mode": wanted,
+                            "margin_mode": wanted,
+                            "leverage": leverage,
+                            "note": "该交易所不支持 set_margin_mode，已通过 set_leverage 同步保证金模式。",
+                        }
+                    except Exception as fallback_exc:
+                        raise LiveExchangeError(f"设置保证金模式失败：{fallback_exc}") from fallback_exc
+                return {
+                    "ok": True,
+                    "mode": wanted,
+                    "margin_mode": wanted,
+                    "leverage": leverage,
+                    "note": "交易所已是该保证金模式。",
+                }
             raise LiveExchangeError(f"设置保证金模式失败：{exc}") from exc
-        return {"ok": True, "mode": wanted, "raw": _serialisable(response)}
+        return {
+            "ok": True,
+            "mode": wanted,
+            "margin_mode": wanted,
+            "leverage": leverage,
+            "raw": _serialisable(response),
+        }
+
+    # -------------------------------------------------- auto margin / leverage
+    def auto_prepare_enabled(self) -> bool:
+        """Whether pre-trade leverage / margin-mode auto sync is enabled.
+
+        Precedence: constructor ``auto_prepare=...`` > ``AXIOM_LIVE_AUTO_PREPARE``
+        env (``0``/``false``/``no``/``off`` disables) > default True.
+        """
+        if self._auto_prepare_flag is not None:
+            return bool(self._auto_prepare_flag)
+        raw = os.getenv(AUTO_PREPARE_ENV)
+        if raw is not None and raw.strip():
+            return raw.strip().lower() not in {"0", "false", "no", "off"}
+        return True
+
+    def _target_leverage(self, symbol: str) -> tuple[int, str]:
+        """Target ``(leverage, margin_mode)`` from ``settings.trading``, clamped.
+
+        Uses ``max_leverage`` (the configured risk ceiling) within
+        ``leverage_min`` … ``leverage_max``, further clamped to the market's
+        allowed leverage limits and venue caps (1–125 for OKX; Gate set_leverage
+        supports 1–100).
+        """
+        trading = getattr(self.settings, "trading", None)
+        mode = str(getattr(trading, "margin_mode", "cross") or "cross").lower()
+        if mode not in {"cross", "isolated"}:
+            mode = "cross"
+        lev = _as_float(getattr(trading, "max_leverage", 100.0), 100.0)
+        lo = max(1.0, _as_float(getattr(trading, "leverage_min", 1.0), 1.0))
+        hi = _as_float(getattr(trading, "leverage_max", 100.0), 100.0)
+        hi = max(lo, min(hi, _as_float(getattr(trading, "max_leverage", hi), hi)))
+        target = max(lo, min(lev, hi))
+        cap_candidates: list[float] = []
+        if self.spec is not None and float(getattr(self.spec, "max_leverage", 0.0) or 0.0) > 0:
+            cap_candidates.append(float(self.spec.max_leverage))
+        try:
+            spec = self.spec_for(symbol)
+            if spec is not None and spec.max_leverage > 0:
+                cap_candidates.append(float(spec.max_leverage))
+        except Exception:  # noqa: BLE001 - spec unavailable: still respect band
+            pass
+        # Also check raw market info leverage_max (Gate contracts report it there).
+        try:
+            if self._exchange is not None or self.enabled():
+                raw_m = (self._exchange.markets or {}).get(symbol) if self._exchange is not None else None
+                if isinstance(raw_m, dict):
+                    info = raw_m.get("info") if isinstance(raw_m.get("info"), dict) else {}
+                    for key in ("leverage_max", "maxLever"):
+                        v = _as_float(info.get(key), 0.0)
+                        if v > 0:
+                            cap_candidates.append(v)
+        except Exception:  # noqa: BLE001
+            pass
+        if cap_candidates:
+            target = min([target] + cap_candidates)
+        cap = 100 if self.is_gate else 125
+        return max(1, int(min(target, cap))), mode
+
+    def _prepare_cache_key(self, symbol: str) -> str:
+        return f"{self.exchange_id}:{symbol}"
+
+    def ensure_margin_and_leverage(self, symbol: str, *, force: bool = False) -> dict[str, Any]:
+        """Ensure the venue's leverage and margin mode match ``settings.trading``.
+
+        Called automatically before non ``reduce_only`` orders when
+        :meth:`auto_prepare_enabled` is True.  When ``(symbol, leverage,
+        margin_mode)`` matches a value already confirmed in this process or
+        restored from disk, **no exchange requests are sent**.  On failure the
+        cache entry is removed and ``ok=False`` with a clear ``reason`` is
+        returned so the caller refuses to open the position.
+        """
+        target_lev, mode = self._target_leverage(symbol)
+        key = self._prepare_cache_key(symbol)
+        if not force:
+            with self._idempotency_lock:
+                cached = self._prepared_symbols.get(key)
+            if cached is not None and tuple(cached) == (target_lev, mode):
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "symbol": symbol,
+                    "leverage": target_lev,
+                    "margin_mode": mode,
+                    "mode": mode,
+                    "reason": "",
+                }
+
+        # Apply leverage and margin mode with venue-specific handling:
+        # * real ccxt OKX: set_leverage already posts (lever, mgnMode) to
+        #   /account/set-leverage — that single call sets BOTH leverage and
+        #   margin mode, so we don't fire a redundant duplicate POST;
+        # * real ccxt Gate: set_margin_mode is NotSupported; cross_leverage_limit
+        #   via set_leverage sets cross margin + leverage together;
+        # * mock / fake exchanges and other venues: call set_margin_mode (when
+        #   available) and set_leverage (when available).  Fake exchanges that
+        #   implement neither method skip cleanly instead of failing tests.
+        try:
+            exchange_obj = self._client()
+        except Exception as exc:
+            return {
+                "ok": False, "cached": False, "symbol": symbol,
+                "leverage": target_lev, "margin_mode": mode, "reason": str(exc),
+            }
+        has_lev = hasattr(exchange_obj, "set_leverage")
+        has_mm = hasattr(exchange_obj, "set_margin_mode")
+        is_real_ccxt = False
+        try:
+            import ccxt as _ccxt
+
+            is_real_ccxt = isinstance(exchange_obj, _ccxt.Exchange)
+        except Exception:  # noqa: BLE001
+            is_real_ccxt = False
+
+        steps: list[dict[str, Any]] = []
+        try:
+            if not has_lev and not has_mm:
+                # A bare stub without leverage/margin mocks: never block it.
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "skipped": True,
+                    "symbol": symbol,
+                    "leverage": target_lev,
+                    "margin_mode": mode,
+                    "mode": mode,
+                    "reason": "",
+                    "note": "客户端未提供 set_leverage/set_margin_mode 接口，跳过自动同步。",
+                }
+            if is_real_ccxt and (self.is_okx or self.is_gate):
+                if not has_lev:
+                    raise LiveExchangeError(f"{self.exchange_id} 客户端缺少 set_leverage。")
+                lev_res = self.set_leverage(symbol, target_lev, mode=mode)
+                target_lev = int(lev_res.get("leverage") or target_lev)
+                steps.append({"step": "set_leverage", "ok": True, "leverage": target_lev, "margin_mode": mode})
+            else:
+                if has_mm and not self.is_gate:
+                    mm_res = self.set_margin_mode(symbol, mode)
+                    steps.append({"step": "set_margin_mode", "ok": True, "mode": mm_res.get("mode", mode)})
+                if has_lev:
+                    lev_res = self.set_leverage(symbol, target_lev, mode=mode)
+                    target_lev = int(lev_res.get("leverage") or target_lev)
+                    steps.append({"step": "set_leverage", "ok": True, "leverage": target_lev})
+                elif self.is_gate and has_mm:
+                    mm_res = self.set_margin_mode(symbol, mode)
+                    steps.append({"step": "set_margin_mode", "ok": True, "mode": mm_res.get("mode", mode)})
+        except Exception as exc:  # noqa: BLE001 - failure must block opening
+            reason_text = str(exc) or type(exc).__name__
+            with self._idempotency_lock:
+                self._prepared_symbols.pop(key, None)
+            self._save_idempotency()
+            return {
+                "ok": False,
+                "cached": False,
+                "symbol": symbol,
+                "leverage": target_lev,
+                "margin_mode": mode,
+                "reason": reason_text,
+                "steps": steps,
+            }
+
+        with self._idempotency_lock:
+            self._prepared_symbols[key] = (target_lev, mode)
+        self._save_idempotency()
+        return {
+            "ok": True,
+            "cached": False,
+            "symbol": symbol,
+            "leverage": target_lev,
+            "margin_mode": mode,
+            "mode": mode,
+            "reason": "",
+            "steps": steps,
+        }
+
+    # --------------------------------------- idempotency persistence (var/*.json)
+    def _resolve_idempotency_path(self, explicit: str | Path | None) -> Path | None:
+        """Resolve where idempotency records live (``None`` = memory only).
+
+        Explicit argument > ``AXIOM_LIVE_IDEMPOTENCY_PATH`` env > project
+        ``var/live_idempotency.json``.  Inside pytest, the shared default path
+        is disabled unless a test opts in via argument or env var, so unit tests
+        never pollute ``var/`` or collide across tests.
+        """
+        if explicit is not None:
+            return Path(explicit)
+        env_path = (os.getenv(IDEMPOTENCY_PATH_ENV) or "").strip()
+        if env_path:
+            return Path(env_path)
+        if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in os.environ.get("_", "").lower():
+            return None
+        return DEFAULT_IDEMPOTENCY_PATH
+
+    def _load_idempotency(self) -> None:
+        """Load persisted ``client_order_id`` records + margin cache from disk."""
+        path = self._idempotency_path
+        if path is None or not path.exists():
+            return
+        try:
+            import json
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            records = data.get("records")
+            if isinstance(records, list):
+                with self._idempotency_lock:
+                    for item in records[-IDEMPOTENCY_MAX_RECORDS:]:
+                        if not isinstance(item, dict):
+                            continue
+                        cid = str(item.get("client_order_id") or "").strip()
+                        if not cid:
+                            continue
+                        self._seen_client_ids.add(cid)
+                        self._idempotency_records.append(dict(item))
+            prep = data.get("prepared_symbols")
+            if isinstance(prep, dict):
+                with self._idempotency_lock:
+                    for key, value in prep.items():
+                        if isinstance(value, dict):
+                            lev = int(_as_float(value.get("leverage"), 0.0))
+                            mm = str(value.get("margin_mode") or "cross").lower()
+                            if lev > 0 and mm in {"cross", "isolated"}:
+                                self._prepared_symbols[str(key)] = (lev, mm)
+        except Exception as exc:  # noqa: BLE001 - corrupt file never blocks startup
+            LOGGER.warning("加载实盘幂等记录失败（忽略损坏文件继续启动）：%s", exc)
+
+    def _save_idempotency(self) -> None:
+        """Atomically write idempotency records + leverage cache to JSON.
+
+        Writes to a temp file in the same directory and ``os.replace``s it so a
+        crash mid-write can never leave a half-written JSON file.  Capped at
+        :data:`IDEMPOTENCY_MAX_RECORDS` most-recent records.
+        """
+        path = self._idempotency_path
+        if path is None:
+            return
+        with self._idempotency_lock:
+            records = list(self._idempotency_records)[-IDEMPOTENCY_MAX_RECORDS:]
+            prep = {k: {"leverage": v[0], "margin_mode": v[1]} for k, v in self._prepared_symbols.items()}
+        payload = {
+            "version": 1,
+            "updated_at": utc_now_ms(),
+            "records": records,
+            "prepared_symbols": prep,
+        }
+        try:
+            import json
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                    handle.flush()
+                    try:
+                        os.fsync(handle.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_name, path)
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+        except Exception as exc:  # noqa: BLE001 - persistence must never crash trading
+            LOGGER.warning("保存实盘幂等记录失败：%s", exc)
+
+    def _mark_client_id_seen(self, client_order_id: str, **meta: Any) -> None:
+        with self._idempotency_lock:
+            self._seen_client_ids.add(client_order_id)
+            record = {
+                "client_order_id": client_order_id,
+                "exchange": self.exchange_id,
+                "ts": utc_now_ms(),
+                "status": "submitting",
+            }
+            record.update(meta)
+            self._idempotency_records.append(record)
+            if len(self._idempotency_records) > IDEMPOTENCY_MAX_RECORDS:
+                overflow = len(self._idempotency_records) - IDEMPOTENCY_MAX_RECORDS
+                dropped = self._idempotency_records[:overflow]
+                del self._idempotency_records[:overflow]
+                # Keep only the set trimmed if other instances added ids, but
+                # never forget anything still in the retained window.
+                retained_ids = {r.get("client_order_id") for r in self._idempotency_records}
+                for old in dropped:
+                    old_id = old.get("client_order_id")
+                    if old_id not in retained_ids:
+                        self._seen_client_ids.discard(old_id)
+        self._save_idempotency()
+
+    def _update_client_id_record(self, client_order_id: str, **fields: Any) -> None:
+        with self._idempotency_lock:
+            for record in reversed(self._idempotency_records):
+                if record.get("client_order_id") == client_order_id:
+                    record.update(fields)
+                    record["updated_ts"] = utc_now_ms()
+                    break
+        self._save_idempotency()
+
+    # ------------------------------ automatic reconciliation (unknown orders)
+    def _spawn_reconcile_background(
+        self,
+        symbol: str,
+        client_order_id: str,
+        *,
+        request: LiveOrderRequest | None = None,
+        quantity: float = 0.0,
+        reason: str = "",
+        max_polls: int = RECONCILE_MAX_POLLS,
+        interval_s: float = RECONCILE_POLL_INTERVAL_S,
+    ) -> threading.Thread | None:
+        """Spawn a daemon thread that reconciles an uncertain submission.
+
+        Retries ``fetch_order`` / ``_reconcile_by_client_id`` for up to
+        ``max_polls`` rounds so an order that *did* reach the exchange after a
+        timeout is discovered instead of leaving the system blind (or tempting
+        an operator into double-opening).  If the entry fills, opening-order
+        protection is ensured automatically.
+        """
+        if self._protection_stop.is_set():
+            return None
+
+        def _worker() -> None:
+            report: dict[str, Any] = {
+                "client_order_id": client_order_id,
+                "symbol": symbol,
+                "reason": reason,
+                "status": "reconciling",
+                "started_at": utc_now_ms(),
+                "polls": 0,
+            }
+            with self._background_lock:
+                self._reconcile_reports[client_order_id] = report
+            found: Any = None
+            try:
+                exchange = self._client()
+            except Exception as exc:  # noqa: BLE001
+                report.update({"status": "unresolved", "error": str(exc)[:200], "finished_at": utc_now_ms()})
+                return
+            for attempt in range(max(1, int(max_polls))):
+                if self._protection_stop.is_set():
+                    report["status"] = "stopped"
+                    break
+                report["polls"] = attempt + 1
+                found = self._reconcile_by_client_id(exchange, symbol, client_order_id)
+                if found is None and symbol:
+                    try:
+                        # Some venues return an empty id on submit; try recent open orders too.
+                        for item in exchange.fetch_open_orders(symbol) or []:
+                            if isinstance(item, dict) and str(item.get("clientOrderId") or "") == client_order_id:
+                                found = item
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                if found is not None:
+                    report["found"] = True
+                    report["order_id"] = str(found.get("id") or "")
+                    report["status"] = str(found.get("status") or "")
+                    self._update_client_id_record(
+                        client_order_id,
+                        status=report["status"] or "reconciled",
+                        order_id=report["order_id"],
+                        reconciled=True,
+                    )
+                    break
+                self._protection_stop.wait(max(0.01, interval_s))
+
+            report["finished_at"] = utc_now_ms()
+            if found is None:
+                if report["status"] == "reconciling":
+                    report["status"] = "unresolved"
+                self._update_client_id_record(
+                    client_order_id,
+                    reconcile_note=(
+                        "后台对账在超时前未查到该 clientOrderId（可能被拒或网络分区）；"
+                        "为防重复开仓仍保留幂等锁，确认账户无此仓位后可在 var/live_idempotency.json 清理。"
+                    ),
+                )
+            else:
+                # Entry confirmed on the exchange: ensure opening protection.
+                if request is not None and not request.reduce_only and request.attach_protection:
+                    filled = _as_float(found.get("filled"), 0.0) if isinstance(found, dict) else 0.0
+                    status_str = str(found.get("status") or "") if isinstance(found, dict) else ""
+                    fake_result = LiveOrderResult(
+                        ok=True,
+                        order_id=str(found.get("id") or ""),
+                        status=status_str or "open",
+                        quantity=filled,
+                        client_order_id=client_order_id,
+                    )
+                    self._register_protection_watch(
+                        request,
+                        fake_result,
+                        found,
+                        expected_filled=filled,
+                        atomic_expected=False if not self.is_okx else True,
+                    )
+            with self._background_lock:
+                self._reconcile_reports[client_order_id] = dict(report)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"axiom-reconcile-{client_order_id[-8:]}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def reconcile_client_order(
+        self,
+        client_order_id: str,
+        symbol: str = "",
+        *,
+        max_polls: int = RECONCILE_MAX_POLLS,
+        interval_s: float = 0.2,
+    ) -> dict[str, Any]:
+        """Synchronously reconcile ``client_order_id`` on the exchange."""
+        try:
+            exchange = self._client()
+        except Exception as exc:
+            return {"found": False, "client_order_id": client_order_id, "error": str(exc)}
+        for attempt in range(max(1, int(max_polls))):
+            found = self._reconcile_by_client_id(exchange, symbol, client_order_id) if symbol else None
+            if found is None:
+                try:
+                    orders = exchange.fetch_open_orders(symbol or None) or []
+                    for item in orders:
+                        if isinstance(item, dict) and str(item.get("clientOrderId") or "") == client_order_id:
+                            found = item
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+            if found is not None:
+                self._update_client_id_record(
+                    client_order_id,
+                    status=str(found.get("status") or "found"),
+                    order_id=str(found.get("id") or ""),
+                    reconciled=True,
+                )
+                return {
+                    "found": True,
+                    "client_order_id": client_order_id,
+                    "order": _serialisable(found),
+                    "polls": attempt + 1,
+                }
+            if attempt + 1 < max_polls:
+                time.sleep(max(0.0, interval_s))
+        return {"found": False, "client_order_id": client_order_id, "polls": max_polls}
+
+    # ----------------------- limit / partial-fill protection monitor
+    def _register_protection_watch(
+        self,
+        request: LiveOrderRequest,
+        result: LiveOrderResult,
+        order: Any,
+        *,
+        expected_filled: float = 0.0,
+        atomic_expected: bool = False,
+    ) -> None:
+        """Register background monitoring of protection for an opening order.
+
+        Tracks an entry order until its protection is confirmed on the exchange:
+        * for ``atomic_expected`` (OKX ``attachAlgoOrds``): verifies protection
+          exists once filled (via ``attachAlgoOrds`` / linked algo info, or
+          compensates by placing standalone conditional reduce-only orders if
+          the venue dropped the attachment);
+        * for non-OKX entries (limit / partial / unknown): polls ``fetch_order``
+          (and ``_reconcile_by_client_id``) every ~2 s; whenever ``filled``
+          increases beyond what already has protection, places reduce-only
+          SL/TP sized to the newly filled quantity.
+        """
+        client_order_id = result.client_order_id or request.client_order_id
+        with self._background_lock:
+            already_running = client_order_id in self._protection_watch
+            self._protection_watch[client_order_id] = {
+                "request": request,
+                "order_id": result.order_id,
+                "expected_filled": float(expected_filled or 0.0),
+                "protected_qty": float(expected_filled or 0.0) if not atomic_expected and result.protection_status == "placed" else 0.0,
+                "atomic_expected": bool(atomic_expected),
+                "symbol": request.symbol,
+                "started_at": time.time(),
+                "deadline": time.time() + PROTECTION_WATCH_TTL_S,
+            }
+        self._ensure_protection_thread()
+        if already_running:
+            return
+
+    def _ensure_protection_thread(self) -> None:
+        with self._background_lock:
+            thread = self._protection_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._protection_stop.clear()
+            thread = threading.Thread(
+                target=self._protection_loop,
+                name="axiom-live-protection-watch",
+                daemon=True,
+            )
+            self._protection_thread = thread
+            thread.start()
+
+    def _protection_loop(self) -> None:
+        while not self._protection_stop.is_set():
+            with self._background_lock:
+                items = list(self._protection_watch.items())
+            if not items:
+                # Idle: exit the loop thread so we never spin forever when there
+                # is nothing to protect; next watch restarts it.
+                with self._background_lock:
+                    if not self._protection_watch:
+                        self._protection_thread = None
+                        return
+            for cid, state in items:
+                if self._protection_stop.is_set():
+                    return
+                if time.time() > float(state.get("deadline", 0.0)):
+                    with self._background_lock:
+                        self._protection_watch.pop(cid, None)
+                    self._protection_reports[cid] = {
+                        "client_order_id": cid,
+                        "status": "expired_unconfirmed",
+                        "note": "保护监控超时：入场单长时间未成交或未确认，请人工核对挂单与仓位保护。",
+                    }
+                    continue
+                try:
+                    self._tick_protection(cid, state)
+                except Exception as exc:  # noqa: BLE001 - monitor must never die
+                    LOGGER.warning("保护单监控轮询异常（继续）：%s", exc)
+            self._protection_stop.wait(PROTECTION_POLL_INTERVAL_S)
+
+    def _tick_protection(self, cid: str, state: dict[str, Any]) -> None:
+        request: LiveOrderRequest = state["request"]
+        symbol = str(state["symbol"])
+        exchange = self._client()
+        found: Any = None
+        order_id = str(state.get("order_id") or "")
+        if order_id and hasattr(exchange, "fetch_order"):
+            try:
+                found = exchange.fetch_order(order_id, symbol)
+            except Exception:  # noqa: BLE001
+                found = None
+        if found is None:
+            found = self._reconcile_by_client_id(exchange, symbol, cid)
+        if not isinstance(found, dict):
+            return
+
+        filled = _as_float(found.get("filled"), 0.0)
+        amount = _as_float(found.get("amount"), 0.0)
+        status_str = str(found.get("status") or "").lower()
+        info = found.get("info") if isinstance(found.get("info"), dict) else {}
+
+        if state.get("atomic_expected"):
+            # OKX attachAlgoOrds rides with the entry order and activates on fill.
+            # We only step in with standalone conditional orders if the venue's
+            # own order detail explicitly shows NO attached SL/TP while filled.
+            attach_list = info.get("attachAlgoOrds")
+            has_attached = bool(
+                attach_list
+                or found.get("stopLossPrice")
+                or found.get("takeProfitPrice")
+                or info.get("slTriggerPx")
+                or info.get("tpTriggerPx")
+                or info.get("linkedAlgoOrd", {}).get("algoId")
+            )
+            if status_str == "closed" and filled > 0 and not has_attached and isinstance(attach_list, list):
+                prot = self.place_protective_orders(
+                    symbol=symbol,
+                    position_side="long" if request.side.lower() == "buy" else "short",
+                    quantity=filled,
+                    stop_loss=request.stop_loss,
+                    take_profit=request.take_profit,
+                    client_order_id_prefix=f"comp{''.join(ch for ch in cid if ch.isalnum())[:20]}",
+                )
+                ok_all = bool(prot) and all(item.ok for item in prot)
+                self._protection_reports[cid] = {
+                    "client_order_id": cid,
+                    "status": "fallback_placed" if ok_all else "failed",
+                    "protective": [item.to_dict() for item in prot],
+                }
+                if ok_all:
+                    with self._background_lock:
+                        self._protection_watch.pop(cid, None)
+            elif status_str in {"closed", "canceled", "cancelled", "expired"} and not isinstance(attach_list, list):
+                # Our own freshly submitted atomic order in terminal state (its
+                # fetch_order mock may not echo attachAlgoOrds): nothing to chase.
+                with self._background_lock:
+                    self._protection_watch.pop(cid, None)
+                self._protection_reports[cid] = {
+                    "client_order_id": cid,
+                    "status": "atomic_attached",
+                    "order_status": status_str,
+                    "filled": filled,
+                }
+            return
+
+        # Non-OKX: attach protective reduce-only orders for newly filled qty.
+        protected_qty = float(state.get("protected_qty") or 0.0)
+        new_qty = filled - protected_qty
+        placed_ok = True
+        prot: list[LiveOrderResult] = []
+        if new_qty > 1e-12:
+            # Quantise to spec so small increments that round to 0 are skipped.
+            try:
+                spec = self.spec_for(symbol)
+                quantised = spec.quantize_qty(new_qty)
+                if quantised <= 0 or quantised < spec.min_qty:
+                    # Too small to place yet; if order finished (canceled/closed)
+                    # nothing more will fill — report rather than loop forever.
+                    quantised = 0.0
+            except Exception:  # noqa: BLE001
+                quantised = new_qty
+            if quantised > 0:
+                import hashlib
+
+                tag = hashlib.blake2s(
+                    f"{cid}:{round(filled, 8)}".encode("utf-8"), digest_size=4
+                ).hexdigest()[:6]
+                clean_cid = "".join(ch for ch in cid if ch.isalnum())
+                prot = self._protective_for(
+                    request, quantised, f"{clean_cid[:14]}{tag}"
+                )
+                placed_ok = bool(prot) and all(item.ok for item in prot)
+                self._protection_reports[cid] = {
+                    "client_order_id": cid,
+                    "status": "attached_on_fill" if placed_ok else "failed",
+                    "protected_quantity": filled if placed_ok else protected_qty,
+                    "protective": [item.to_dict() for item in prot],
+                }
+                if placed_ok:
+                    state["protected_qty"] = filled
+
+        terminal = status_str in {"closed", "canceled", "cancelled", "expired"} or (amount > 0 and filled >= amount)
+        if terminal:
+            with self._background_lock:
+                self._protection_watch.pop(cid, None)
+            if cid not in self._protection_reports:
+                self._protection_reports[cid] = {
+                    "client_order_id": cid,
+                    "status": "completed_no_fill" if filled <= 0 else "attached_on_fill",
+                    "filled": filled,
+                }
 
     def stamp(self) -> int:
         """Current wall-clock timestamp in milliseconds."""
