@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +212,42 @@ class ExecutionConfig(BaseModel):
         return value
 
 
+DATA_PROVIDER_PRESETS = ("auto", "okx", "gate", "binance", "bybit", "synthetic")
+CCXT_EXCHANGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
+
+
+def validate_data_provider(value: Any) -> str:
+    """Validate and normalise ``data.provider``.
+
+    Accepted values are ``auto`` / ``okx`` / ``gate`` / ``binance`` / ``bybit`` /
+    ``synthetic`` and ``ccxt:<exchange_id>`` where ``<exchange_id>`` is a non-empty
+    ccxt exchange identifier (for example ``ccxt:okx``, ``ccxt:binanceusdm``,
+    ``ccxt:bitget`` or ``ccxt:bingx``).  Invalid strings raise ``ValueError``
+    with a Chinese explanation.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "数据源 provider 不能为空；可选 auto、okx、gate、binance、bybit、synthetic "
+            "或 ccxt:<交易所名>（如 ccxt:okx）"
+        )
+    text = value.strip().lower()
+    if text in DATA_PROVIDER_PRESETS:
+        return text
+    if text.startswith("ccxt:"):
+        exchange_id = text.split(":", 1)[1].strip()
+        if CCXT_EXCHANGE_ID_RE.fullmatch(exchange_id):
+            return f"ccxt:{exchange_id}"
+        raise ValueError(
+            f"数据源 {value!r} 格式不正确：ccxt 数据源必须写成 ccxt:<交易所名>，"
+            "例如 ccxt:okx、ccxt:binanceusdm、ccxt:bitget、ccxt:bingx"
+        )
+    raise ValueError(
+        f"不支持的数据源 provider={value!r}；可选 auto（自动）、okx（欧易）、gate（Gate.io）、"
+        "binance（币安永续）、bybit（Bybit 永续）、synthetic（离线合成）或 "
+        "ccxt:<交易所名>（如 ccxt:okx、ccxt:bitget、ccxt:bingx）"
+    )
+
+
 class DataConfig(BaseModel):
     """Market data sourcing and fallback policy."""
 
@@ -218,6 +255,11 @@ class DataConfig(BaseModel):
     fallback_synthetic: bool = True
     request_timeout_seconds: float = 8.0
     cache_ttl_seconds: float = 8.0
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, value: str) -> str:
+        return validate_data_provider(value)
 
 
 class PaperConfig(BaseModel):

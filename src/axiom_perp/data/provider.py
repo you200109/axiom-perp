@@ -10,6 +10,7 @@ system keeps working when the network is unavailable.
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Protocol
@@ -17,6 +18,7 @@ from typing import Protocol
 import httpx
 import pandas as pd
 
+from ..config import validate_data_provider
 from ..utils import timeframe_to_ms
 from .models import InstrumentSpec, drop_unclosed_bars, normalize_candles
 from .synthetic import generate_synthetic_candles
@@ -40,6 +42,17 @@ BINANCE_INTERVALS = {
 
 class ProviderError(RuntimeError):
     """Raised when a data provider cannot serve the request."""
+
+
+LIVE_MICRO_CACHE_SECONDS = 2.0
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return number if number == number else default  # NaN guard
 
 
 def split_symbol(symbol: str) -> tuple[str, str]:
@@ -93,6 +106,90 @@ class BinanceFuturesProvider:
 
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
+        self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
+        self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    def _fetch_klines_raw(self, symbol: str, interval: str, limit: int) -> list[list]:
+        url = f"{self.BASE_URL}/fapi/v1/klines"
+        params = {
+            "symbol": base_symbol(symbol),
+            "interval": interval,
+            "limit": int(min(max(limit, 1), 1500)),
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.get(url, params=params)
+                response.raise_for_status()
+                payload = response.json()
+        except Exception as exc:
+            raise ProviderError(f"binance request failed: {exc}") from exc
+        if not isinstance(payload, list) or not payload:
+            raise ProviderError("binance returned an empty kline payload")
+        return payload
+
+    def fetch_ticker(self, symbol: str) -> dict[str, float]:
+        """Live 24h ticker from Binance USD-M ``/fapi/v1/ticker/24hr`` (<=2s micro-cache)."""
+        key = base_symbol(symbol)
+        now = time.monotonic()
+        cached = self._ticker_cache.get(key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        url = f"{self.BASE_URL}/fapi/v1/ticker/24hr"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.get(url, params={"symbol": key})
+                response.raise_for_status()
+                entry = response.json()
+        except Exception as exc:
+            raise ProviderError(f"binance ticker failed: {exc}") from exc
+        if not isinstance(entry, dict) or _as_float(entry.get("lastPrice")) <= 0:
+            raise ProviderError(f"binance ticker has no last price: {symbol}")
+        last = _as_float(entry.get("lastPrice"))
+        quote_vol = _as_float(entry.get("quoteVolume"))
+        base_vol = _as_float(entry.get("volume"))
+        if quote_vol <= 0 and base_vol > 0:
+            quote_vol = base_vol * last
+        ticker = {
+            "last": last,
+            "mark_price": last,
+            "index_price": 0.0,
+            "funding_rate": 0.0,
+            "change_percentage": _as_float(entry.get("priceChangePercent")),
+            "volume_24h": quote_vol if quote_vol > 0 else base_vol * last,
+            "volume_24h_base": base_vol,
+            "volume_24h_quote": quote_vol if quote_vol > 0 else base_vol * last,
+            "quanto_multiplier": 1.0,
+            "high_24h": _as_float(entry.get("highPrice")) or last,
+            "low_24h": _as_float(entry.get("lowPrice")) or last,
+        }
+        self._ticker_cache[key] = (ticker, time.monotonic())
+        return ticker
+
+    def fetch_forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
+        """Newest (still forming) Binance bar as ``[ts_ms, o, h, l, c, vol_base]``."""
+        interval = BINANCE_INTERVALS.get(timeframe)
+        if interval is None:
+            return None
+        cache_key = (base_symbol(symbol), interval)
+        now = time.monotonic()
+        cached = self._forming_cache.get(cache_key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        try:
+            rows = self._fetch_klines_raw(symbol, interval, 1)
+            last = rows[-1]
+            bar: list[float] | None = [
+                int(last[0]),
+                float(last[1]),
+                float(last[2]),
+                float(last[3]),
+                float(last[4]),
+                float(last[5]),
+            ]
+        except Exception:
+            return None
+        self._forming_cache[cache_key] = (bar, time.monotonic())
+        return bar
 
     def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
         interval = BINANCE_INTERVALS.get(timeframe)
@@ -183,6 +280,90 @@ class BybitFuturesProvider:
 
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
+        self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
+        self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    def fetch_ticker(self, symbol: str) -> dict[str, float]:
+        """Live linear ticker from Bybit ``/v5/market/tickers`` (<=2s micro-cache)."""
+        key = base_symbol(symbol)
+        now = time.monotonic()
+        cached = self._ticker_cache.get(key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        url = f"{self.BASE_URL}/v5/market/tickers"
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.get(url, params={"category": "linear", "symbol": key})
+                response.raise_for_status()
+                payload = response.json()
+        except Exception as exc:
+            raise ProviderError(f"bybit ticker failed: {exc}") from exc
+        rows = (payload or {}).get("result", {}).get("list", [])
+        if not rows:
+            raise ProviderError(f"bybit ticker not found: {symbol}")
+        entry = rows[0]
+        last = _as_float(entry.get("lastPrice"))
+        if last <= 0:
+            raise ProviderError(f"bybit ticker has no last price: {symbol}")
+        base_vol = _as_float(entry.get("volume24h"))
+        quote_vol = _as_float(entry.get("turnover24h")) or base_vol * last
+        # Bybit price24hPcnt is a fraction (e.g. 0.023 = +2.3%).
+        change_pct = _as_float(entry.get("price24hPcnt")) * 100.0
+        ticker = {
+            "last": last,
+            "mark_price": _as_float(entry.get("markPrice")) or last,
+            "index_price": _as_float(entry.get("indexPrice")),
+            "funding_rate": _as_float(entry.get("fundingRate")),
+            "change_percentage": change_pct,
+            "volume_24h": quote_vol if quote_vol > 0 else base_vol * last,
+            "volume_24h_base": base_vol,
+            "volume_24h_quote": quote_vol if quote_vol > 0 else base_vol * last,
+            "quanto_multiplier": 1.0,
+            "high_24h": _as_float(entry.get("highPrice24h")) or last,
+            "low_24h": _as_float(entry.get("lowPrice24h")) or last,
+        }
+        self._ticker_cache[key] = (ticker, time.monotonic())
+        return ticker
+
+    def fetch_forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
+        """Newest (still forming) Bybit linear bar ``[ts_ms, o, h, l, c, vol_base]``."""
+        interval = self.INTERVALS.get(timeframe)
+        if interval is None:
+            return None
+        cache_key = (base_symbol(symbol), interval)
+        now = time.monotonic()
+        cached = self._forming_cache.get(cache_key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        try:
+            with httpx.Client(timeout=min(self.timeout, 4.0)) as client:
+                response = client.get(
+                    f"{self.BASE_URL}/v5/market/kline",
+                    params={
+                        "category": "linear",
+                        "symbol": cache_key[0],
+                        "interval": interval,
+                        "limit": 1,
+                    },
+                )
+                response.raise_for_status()
+                payload = response.json()
+            rows = (payload or {}).get("result", {}).get("list", [])
+            if not rows:
+                return None
+            row = max(rows, key=lambda item: int(item[0]))
+            bar: list[float] | None = [
+                int(row[0]),
+                float(row[1]),
+                float(row[2]),
+                float(row[3]),
+                float(row[4]),
+                float(row[5]),
+            ]
+        except Exception:
+            return None
+        self._forming_cache[cache_key] = (bar, time.monotonic())
+        return bar
 
     def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
         interval = self.INTERVALS.get(timeframe)
@@ -261,6 +442,8 @@ class GateFuturesProvider:
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
         self._contract_cache: dict[str, dict] = {}
+        self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
+        self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
 
     @staticmethod
     def contract_name(symbol: str) -> str:
@@ -385,8 +568,18 @@ class GateFuturesProvider:
         )
 
     def fetch_ticker(self, symbol: str) -> dict[str, float]:
-        """Latest ticker fields including mark/index price and funding rate."""
+        """Latest Gate real-time ticker (``last`` = latest trade, <=2s micro-cache).
+
+        Reads ``/api/v4/futures/usdt/tickers?contract=...`` directly — never a
+        1H close — and exposes the exact dashboard keys (``last``, ``mark_price``,
+        ``change_percentage`` in percentage points, ``high_24h``, ``low_24h``,
+        ``volume_24h`` in quote USDT).
+        """
         contract = self.contract_name(symbol)
+        now = time.monotonic()
+        cached = self._ticker_cache.get(contract)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 response = client.get(
@@ -399,37 +592,54 @@ class GateFuturesProvider:
         if not isinstance(payload, list) or not payload:
             raise ProviderError(f"ticker not found on gate: {symbol}")
         entry = payload[0]
-        multiplier = float(entry.get("quanto_multiplier", 0.0) or 0.0)
-        quote_vol = float(entry.get("volume_24h_quote", 0.0) or 0.0)
-        contracts_24h = float(entry.get("volume_24h", 0.0) or 0.0)
-        base_vol = float(entry.get("volume_24h_base", 0.0) or 0.0) or contracts_24h * multiplier
+        last = _as_float(entry.get("last"))
+        if last <= 0:
+            raise ProviderError(f"gate ticker has no last price: {symbol}")
+        multiplier = _as_float(entry.get("quanto_multiplier"), 0.0)
+        quote_vol = _as_float(entry.get("volume_24h_quote"))
+        contracts_24h = _as_float(entry.get("volume_24h"))
+        base_vol = _as_float(entry.get("volume_24h_base")) or contracts_24h * multiplier
         if quote_vol <= 0 and base_vol > 0:
-            quote_vol = base_vol * float(entry.get("last", 0.0) or 0.0)
-        return {
-            "last": float(entry.get("last", 0.0)),
-            "mark_price": float(entry.get("mark_price", 0.0)),
-            "index_price": float(entry.get("index_price", 0.0)),
-            "funding_rate": float(entry.get("funding_rate", 0.0)),
-            "change_percentage": float(entry.get("change_percentage", 0.0)),
-            "volume_24h": quote_vol if quote_vol > 0 else contracts_24h * multiplier,
+            quote_vol = base_vol * last
+        ticker = {
+            "last": last,
+            "mark_price": _as_float(entry.get("mark_price")) or last,
+            "index_price": _as_float(entry.get("index_price")),
+            "funding_rate": _as_float(entry.get("funding_rate")),
+            "change_percentage": _as_float(entry.get("change_percentage")),
+            "volume_24h": quote_vol if quote_vol > 0 else base_vol * last,
             "volume_24h_base": base_vol,
-            "volume_24h_quote": quote_vol,
+            "volume_24h_quote": quote_vol if quote_vol > 0 else base_vol * last,
             "quanto_multiplier": multiplier,
-            "high_24h": float(entry.get("high_24h", 0.0)),
-            "low_24h": float(entry.get("low_24h", 0.0)),
+            "high_24h": _as_float(entry.get("high_24h")) or last,
+            "low_24h": _as_float(entry.get("low_24h")) or last,
         }
+        self._ticker_cache[contract] = (ticker, time.monotonic())
+        return ticker
+
+    def _quanto_multiplier(self, symbol: str) -> float:
+        try:
+            return float(self._contract_info(symbol).get("quanto_multiplier", 1.0)) or 1.0
+        except Exception:
+            return 1.0
 
     def fetch_forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
-        """Return the currently forming [ts, o, h, l, c, v_base] bar (never fed into signal logic)."""
+        """Currently forming ``[ts_ms, o, h, l, c, v_base]`` bar with live last price as close."""
         interval = self.INTERVALS.get(timeframe)
         if interval is None:
             return None
-        multiplier = float(self._contract_info(symbol).get("quanto_multiplier", 1.0)) or 1.0
+        contract = self.contract_name(symbol)
+        cache_key = (contract, interval)
+        now = time.monotonic()
+        cached = self._forming_cache.get(cache_key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        multiplier = self._quanto_multiplier(symbol)
         try:
             with httpx.Client(timeout=min(self.timeout, 4.0)) as client:
                 response = client.get(
                     f"{self.BASE_URL}/api/v4/futures/usdt/candlesticks",
-                    params={"contract": self.contract_name(symbol), "interval": interval, "limit": 1},
+                    params={"contract": contract, "interval": interval, "limit": 2},
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -437,15 +647,30 @@ class GateFuturesProvider:
             return None
         if not isinstance(payload, list) or not payload:
             return None
-        item = payload[-1]
-        return [
+        item = max(payload, key=lambda row: int(row["t"]))
+        open_ = float(item["o"])
+        high = float(item["h"])
+        low = float(item["l"])
+        close = float(item["c"])
+        # Keep the forming bar's close pinned to the real-time last trade.
+        try:
+            last = float(self.fetch_ticker(symbol).get("last", 0.0) or 0.0)
+            if last > 0:
+                close = last
+                high = max(high, last)
+                low = min(low, last)
+        except Exception:
+            pass
+        bar = [
             int(item["t"]) * 1000,
-            float(item["o"]),
-            float(item["h"]),
-            float(item["l"]),
-            float(item["c"]),
+            open_,
+            high,
+            low,
+            close,
             float(item["v"]) * multiplier,
         ]
+        self._forming_cache[cache_key] = (bar, time.monotonic())
+        return bar
 
     def fetch_funding_history(self, symbol: str, limit: int = 100) -> list[dict[str, float]]:
         """Funding rate history as ``[{"ts": ms, "rate": fraction}, ...]``."""
@@ -489,6 +714,7 @@ class CcxtProvider:
         exchange_ids: list[str] | None = None,
         timeout: float = 8.0,
         testnet: bool = False,
+        strict: bool = False,
     ) -> None:
         try:
             import ccxt
@@ -503,6 +729,7 @@ class CcxtProvider:
             raise ProviderError(
                 f"ccxt 不支持交易所 {candidates}，可用示例：{exchanges[:8]}"
             )
+        self.strict = bool(strict)
         self.exchange_id = self.exchange_ids[0]
         self.active_exchange_id = ""
         self.timeout = float(timeout)
@@ -510,6 +737,12 @@ class CcxtProvider:
         self._ccxt = ccxt
         self._exchange = None
         self._markets: dict | None = None
+        self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
+        self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    @property
+    def venue_label(self) -> str:
+        return self.active_exchange_id or self.exchange_id or "ccxt"
 
     # ------------------------------------------------------------- internals
     def _probe(self, exchange_id: str):
@@ -554,6 +787,8 @@ class CcxtProvider:
                 errors.append("ccxt 交易所探测超时")
             finally:
                 executor.shutdown(wait=False, cancel_futures=True)
+            if self._exchange is None:
+                raise ProviderError("ccxt 交易所初始化失败：" + "; ".join(errors))
             if self._exchange is None:
                 raise ProviderError("ccxt 交易所初始化失败：" + "; ".join(errors))
         return self._exchange
@@ -621,6 +856,85 @@ class CcxtProvider:
         frame = drop_unclosed_bars(frame, timeframe)
         return frame.tail(wanted).reset_index(drop=True)
 
+    def fetch_ticker(self, symbol: str) -> dict[str, float]:
+        """Live ccxt ``fetch_ticker`` mapped to the dashboard ticker schema."""
+        resolved_key = base_symbol(symbol)
+        now = time.monotonic()
+        cached = self._ticker_cache.get(resolved_key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        try:
+            exchange = self._get_exchange()
+            resolved = self._resolve_symbol(symbol)
+            raw = exchange.fetch_ticker(resolved)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"ccxt fetch_ticker 失败：{exc}") from exc
+        if not isinstance(raw, dict):
+            raise ProviderError(f"ccxt ticker 返回非字典结构：{symbol}")
+        last = _as_float(raw.get("last"), _as_float(raw.get("close")))
+        if last <= 0:
+            raise ProviderError(f"ccxt ticker 缺少最新成交价：{symbol}")
+        info = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+        quote_vol = _as_float(raw.get("quoteVolume"))
+        base_vol = _as_float(raw.get("baseVolume"))
+        if quote_vol <= 0 and base_vol > 0:
+            quote_vol = base_vol * last
+        change_pct = _as_float(raw.get("percentage"))
+        if raw.get("percentage") is None:
+            open_24h = _as_float(raw.get("open"))
+            if open_24h > 0:
+                change_pct = (last / open_24h - 1.0) * 100.0
+            elif info.get("change_percentage") is not None:
+                change_pct = _as_float(info.get("change_percentage"))
+        funding = _as_float(raw.get("fundingRate")) if raw.get("fundingRate") is not None else 0.0
+        ticker = {
+            "last": last,
+            "mark_price": _as_float(raw.get("markPrice")) or last,
+            "index_price": _as_float(raw.get("indexPrice")),
+            "funding_rate": funding,
+            "change_percentage": change_pct,
+            "volume_24h": quote_vol if quote_vol > 0 else base_vol * last,
+            "volume_24h_base": base_vol,
+            "volume_24h_quote": quote_vol if quote_vol > 0 else base_vol * last,
+            "quanto_multiplier": 1.0,
+            "high_24h": _as_float(raw.get("high")) or last,
+            "low_24h": _as_float(raw.get("low")) or last,
+        }
+        self._ticker_cache[resolved_key] = (ticker, time.monotonic())
+        return ticker
+
+    def fetch_forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
+        """Newest ccxt OHLCV row ``[ts_ms, o, h, l, c, vol_base]`` (unclosed bar included)."""
+        cache_key = (base_symbol(symbol), str(timeframe))
+        now = time.monotonic()
+        cached = self._forming_cache.get(cache_key)
+        if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
+            return cached[0]
+        try:
+            exchange = self._get_exchange()
+            resolved = self._resolve_symbol(symbol)
+            rows = exchange.fetch_ohlcv(resolved, timeframe=timeframe, limit=2)
+        except Exception:
+            return None
+        if not rows:
+            return None
+        row = max(rows, key=lambda item: int(item[0]))
+        try:
+            bar: list[float] | None = [
+                int(row[0]),
+                float(row[1]),
+                float(row[2]),
+                float(row[3]),
+                float(row[4]),
+                float(row[5] or 0.0),
+            ]
+        except (TypeError, ValueError, IndexError):
+            return None
+        self._forming_cache[cache_key] = (bar, time.monotonic())
+        return bar
+
     def fetch_spec(self, symbol: str) -> InstrumentSpec:
         """Exchange filters for ``symbol`` (falls back to sane defaults)."""
         market = None
@@ -671,19 +985,29 @@ class SyntheticProvider:
 
 
 class ResilientProvider:
-    """Tries live providers in order and degrades to synthetic data."""
+    """Tries live providers in order and degrades to synthetic data.
+
+    ``provider`` may be ``auto``, one of ``okx`` / ``gate`` / ``binance`` /
+    ``bybit`` / ``synthetic``, or ``ccxt:<exchange_id>`` for any ccxt-supported
+    derivatives venue.  An explicitly selected single venue only pulls candles
+    from that venue (plus synthetic when ``fallback_synthetic`` is enabled).
+    """
 
     def __init__(
         self,
         provider: str = "auto",
         timeout: float = 8.0,
         fallback_synthetic: bool = True,
-        exchange_id: str = "binanceusdm",
+        exchange_id: str = "gate",
     ) -> None:
-        self.requested = provider
+        self.requested = self._normalise_requested(provider)
         self.timeout = timeout
         self.fallback_synthetic = fallback_synthetic
-        self.exchange_id = exchange_id
+        # Venue of the execution account (from settings.execution.exchange);
+        # ``ccxt:<id>`` targets keep their ccxt exchange id separately so an
+        # explicit ccxt venue is never overwritten by the execution venue.
+        self.exchange_id = str(exchange_id or "gate").strip().lower()
+        self.venue_id = self.exchange_id
         self._live = {
             "gate": GateFuturesProvider(timeout=timeout),
             "binance": BinanceFuturesProvider(timeout=timeout),
@@ -699,47 +1023,79 @@ class ResilientProvider:
         except Exception as exc:  # pragma: no cover - defensive
             LOGGER.warning("okx provider unavailable: %s", exc)
         self._ccxt_provider: CcxtProvider | None = None
+        self._ccxt_key: str = ""
         self._ccxt_failed = False
+        self._ccxt_failed_key: str = ""
         self._preferred: DataProvider | None = None
         self._synthetic = SyntheticProvider()
         self.last_source = "synthetic"
         self.last_error: str | None = None
 
+    @staticmethod
+    def _normalise_requested(provider: str) -> str:
+        try:
+            return validate_data_provider(provider)
+        except ValueError:
+            # Keep ResilientProvider lenient at runtime for non-Settings callers
+            # while still stripping surrounding whitespace.
+            text = str(provider or "auto").strip().lower()
+            return text or "auto"
+
     @property
     def name(self) -> str:
         return self.last_source
 
+    @property
+    def _is_auto(self) -> bool:
+        return self.requested == "auto"
+
+    def _gate_first_auto(self) -> bool:
+        """In auto mode, Gate leads unless execution venue is OKX.
+
+        Gate is reachable and fast on this machine whereas Binance / Bybit direct
+        REST times out; putting Gate first for Gate/default venues avoids
+        burning timeouts on unreachable exchanges on every cold request.
+        """
+        return not self._okx_venue()
+
     def _ordered(self) -> list[DataProvider]:
         fallback: list[DataProvider] = [self._synthetic] if self.fallback_synthetic else []
-        if self.requested.startswith("ccxt"):
-            if ":" in self.requested:
-                self.exchange_id = self.requested.split(":", 1)[1]
-                self._ccxt_provider = None
-                self._ccxt_failed = False
-            provider = self._ccxt()
+        requested = self.requested
+        if requested.startswith("ccxt"):
+            # Explicit ccxt:<id> -> CcxtProvider for that exact venue only
+            # (plus synthetic fallback if enabled).  Bare ``ccxt`` (legacy) uses
+            # the execution venue's exchange_id with legacy candidate list.
+            ccxt_id = requested.split(":", 1)[1] if ":" in requested else ""
+            provider = self._ccxt(venue_id=ccxt_id or None)
             if provider is not None:
                 return [provider, *fallback]
             return fallback
-        if self.requested in self._live:
-            return [self._live[self.requested], *fallback]
-        if self.requested == "synthetic":
+        if requested in self._live:
+            return [self._live[requested], *fallback]
+        if requested == "synthetic":
             return [self._synthetic]
+
+        # requested == "auto": venue-aware live chain.
         chain: list[DataProvider] = []
-        if self._preferred is not None:
-            chain.append(self._preferred)
-        # When the configured venue is OKX (execution.exchange = "okx"), OKX
-        # public candles lead the chain so the strategies / backtests / paper
-        # desk are fed by OKX itself, not only the read-only /api/okx/* layer.
         okx_provider = self._live.get("okx")
-        if okx_provider is not None and self._okx_venue() and okx_provider not in chain:
+        if okx_provider is not None and self._okx_venue():
+            # execution.exchange = okx: OKX first, then Gate, then ccxt / native REST.
             chain.append(okx_provider)
-        if self._live["gate"] not in chain:
             chain.append(self._live["gate"])
-        ccxt_provider = self._ccxt()
+        else:
+            # Gate / default venue: Gate first so slow or unreachable venues
+            # (Binance/Bybit direct timeouts on this machine) are never awaited
+            # before Gate answers.  Keep the classic non-OKX chain (no OKX probe).
+            chain.append(self._live["gate"])
+        if self._preferred is not None and self._preferred not in chain:
+            chain.append(self._preferred)
+        ccxt_provider = self._ccxt(venue_id=None)
         if ccxt_provider is not None and ccxt_provider not in chain:
             chain.append(ccxt_provider)
-        chain.append(self._live["binance"])
-        chain.append(self._live["bybit"])
+        if self._live["binance"] not in chain:
+            chain.append(self._live["binance"])
+        if self._live["bybit"] not in chain:
+            chain.append(self._live["bybit"])
         chain.extend(fallback)
         return chain
 
@@ -747,19 +1103,73 @@ class ResilientProvider:
         """True when the configured exchange is OKX / 欧易 (``okx`` / ``okex``)."""
         return str(self.exchange_id or "").strip().lower() in {"okx", "okex"}
 
-    def _ccxt(self) -> CcxtProvider | None:
-        """Build (and cache) the ccxt provider; ``None`` when ccxt is unusable."""
-        if self._ccxt_provider is None and not self._ccxt_failed:
+    def _ccxt(self, venue_id: str | None = None) -> CcxtProvider | None:
+        """Build (and cache) the ccxt provider; ``None`` when ccxt is unusable.
+
+        ``venue_id`` set (from ``ccxt:<id>``) targets exactly that ccxt exchange
+        (``strict`` single-venue list — never silently swaps to another venue).
+        ``venue_id=None`` is the legacy ``auto`` helper: candidates
+        ``[venue, bybit, gate]`` excluding slow binanceusdm probing unless the
+        execution venue itself is binance/binanceusdm.
+        """
+        if venue_id is not None:
+            key = f"strict:{venue_id}"
+            if self._ccxt_provider is not None and self._ccxt_key == key:
+                return self._ccxt_provider
+            if self._ccxt_failed and self._ccxt_failed_key == key:
+                return None
             try:
-                self._ccxt_provider = CcxtProvider(
-                    exchange_id=self.exchange_id,
-                    exchange_ids=[self.exchange_id, "bybit", "gate"],
+                provider = CcxtProvider(
+                    exchange_id=venue_id,
+                    exchange_ids=[venue_id],
                     timeout=self.timeout,
+                    strict=True,
                 )
+                self._ccxt_provider = provider
+                self._ccxt_key = key
+                self._ccxt_failed = False
+                return provider
             except ProviderError as exc:
                 self._ccxt_failed = True
+                self._ccxt_failed_key = key
+                self._ccxt_provider = None
+                self._ccxt_key = ""
                 LOGGER.warning("ccxt provider unavailable: %s", exc)
-        return self._ccxt_provider
+                return None
+
+        key = f"auto:{self.exchange_id}"
+        if self._ccxt_provider is not None and self._ccxt_key == key:
+            return self._ccxt_provider
+        if self._ccxt_failed and self._ccxt_failed_key == key:
+            return None
+        raw_venue = self.exchange_id or "gate"
+        venue_map = {
+            "gate": "gate",
+            "okx": "okx",
+            "okex": "okx",
+            "binance": "binanceusdm",
+            "binanceusdm": "binanceusdm",
+            "bybit": "bybit",
+        }
+        mapped = venue_map.get(raw_venue, raw_venue)
+        candidates = list(dict.fromkeys([mapped, "bybit", "gate"]))
+        try:
+            provider = CcxtProvider(
+                exchange_id=mapped,
+                exchange_ids=candidates,
+                timeout=self.timeout,
+            )
+            self._ccxt_provider = provider
+            self._ccxt_key = key
+            self._ccxt_failed = False
+            return provider
+        except ProviderError as exc:
+            self._ccxt_failed = True
+            self._ccxt_failed_key = key
+            self._ccxt_provider = None
+            self._ccxt_key = ""
+            LOGGER.warning("ccxt provider unavailable: %s", exc)
+            return None
 
     def fetch_candles(self, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
         errors: list[str] = []
@@ -773,8 +1183,9 @@ class ResilientProvider:
                 # the UI must be able to explain *why* live data was skipped.
                 self.last_error = "; ".join(errors) if provider is self._synthetic else None
                 if provider is not self._synthetic:
-                    # Remember the provider that answered so the next request
-                    # does not pay the timeout of the unreachable ones.
+                    # Remember the last responder; only ``auto`` mode uses
+                    # ``_preferred`` to reorder ``_ordered()``, so an explicitly
+                    # selected single venue is never steered elsewhere.
                     self._preferred = provider
                 return frame
             except ProviderError as exc:
@@ -788,9 +1199,35 @@ class ResilientProvider:
         self.last_error = "; ".join(errors)
         return self._synthetic.fetch_candles(symbol, timeframe, limit)
 
+    def _quote_order(self) -> list[DataProvider]:
+        """Provider order for ticker / forming_bar lookups.
+
+        Follows ``_ordered()`` (so an explicit venue tries itself first and a
+        synthetic-only selection returns no live quote), then — for live
+        selections — tries the other reachable venues (Gate first) so a header
+        ticker still resolves if the primary venue's ticker endpoint hiccups.
+        Synthetic is never a quote source.
+        """
+        ordered = [p for p in self._ordered() if p is not self._synthetic]
+        if not ordered:
+            return []
+        chain = list(ordered)
+        for extra in (self._live.get("gate"), self._live.get("okx"), self._live.get("bybit"), self._live.get("binance")):
+            if extra is not None and extra not in chain:
+                chain.append(extra)
+        return chain
+
     def fetch_ticker(self, symbol: str) -> dict | None:
-        """Best-effort live ticker from a real venue (``None`` when only synthetic is available)."""
-        for provider in self._ordered():
+        """Best-effort live ticker from a real venue (``None`` when only synthetic is available).
+
+        When ``data.provider`` is ``synthetic`` returns ``None`` so offline mode
+        stays deterministic.  For explicit live venues (e.g. ``gate``) tries the
+        selected venue first and falls back to other live venues on failure,
+        never raising into the HTTP layer.
+        """
+        if self.requested == "synthetic":
+            return None
+        for provider in self._quote_order():
             method = getattr(provider, "fetch_ticker", None)
             if method is None:
                 continue
@@ -798,13 +1235,15 @@ class ResilientProvider:
                 value = method(symbol)
             except Exception:
                 continue
-            if value is not None:
+            if value and float(value.get("last", 0.0) or 0.0) > 0:
                 return value
         return None
 
     def fetch_forming_bar(self, symbol: str, timeframe: str) -> list[float] | None:
-        """Best-effort currently forming bar from the live REST provider."""
-        for provider in self._ordered():
+        """Best-effort currently forming bar (``None`` on failure or synthetic-only)."""
+        if self.requested == "synthetic":
+            return None
+        for provider in self._quote_order():
             method = getattr(provider, "fetch_forming_bar", None)
             if method is None:
                 continue
@@ -818,13 +1257,13 @@ class ResilientProvider:
 
     def fetch_spec(self, symbol: str) -> InstrumentSpec:
         providers = self._ordered()
-        if self._preferred is not None and self._preferred in providers:
+        if self._is_auto and self._preferred is not None and self._preferred in providers:
             providers.remove(self._preferred)
             providers.insert(0, self._preferred)
         for provider in providers:
             try:
                 spec = provider.fetch_spec(symbol)
-                if provider is not self._synthetic:
+                if provider is not self._synthetic and self._is_auto:
                     self._preferred = provider
                 return spec
             except ProviderError:

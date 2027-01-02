@@ -30,6 +30,81 @@ interface SettingsProps {
   onSaved: (settings: AppSettings) => void;
 }
 
+const PROVIDER_PRESETS = ['auto', 'okx', 'gate', 'binance', 'bybit', 'synthetic'] as const;
+const CCXT_ID_PATTERN = /^[a-z0-9][a-z0-9_]{0,63}$/;
+
+const COMMON_CCXT_PROVIDERS = [
+  'ccxt:okx',
+  'ccxt:binanceusdm',
+  'ccxt:gate',
+  'ccxt:bybit',
+  'ccxt:bitget',
+  'ccxt:bingx',
+  'ccxt:kucoinfutures',
+  'ccxt:mexc',
+  'ccxt:htx',
+  'ccxt:krakenfutures',
+  'ccxt:deribit',
+  'ccxt:hyperliquid',
+] as const;
+
+function isValidProvider(value: string): boolean {
+  const text = value.trim().toLowerCase();
+  if ((PROVIDER_PRESETS as readonly string[]).includes(text)) return true;
+  if (text.startsWith('ccxt:')) {
+    const id = text.slice('ccxt:'.length).trim();
+    return CCXT_ID_PATTERN.test(id);
+  }
+  return false;
+}
+
+function formatRr(value: number): string {
+  return Number.isInteger(value) ? value.toFixed(1) : String(Number(value.toFixed(4)));
+}
+
+/** Normalise draft before validation/save so target_rr never sits below min_rr. */
+function alignStrategyRr(draft: AppSettings): { next: AppSettings; notice: string | null } {
+  const minRr = draft.strategy.min_rr;
+  const rawTarget = draft.strategy.target_rr;
+  const targetRr = typeof rawTarget === 'number' ? rawTarget : NaN;
+  if (!Number.isFinite(minRr)) return { next: draft, notice: null };
+  if (!Number.isFinite(targetRr) || targetRr < minRr) {
+    const shown = formatRr(minRr);
+    const next: AppSettings = {
+      ...draft,
+      strategy: { ...draft.strategy, target_rr: minRr },
+    };
+    return {
+      next,
+      notice: `目标盈亏比已自动调整为最低盈亏比 ${shown}，避免信号被全部过滤`,
+    };
+  }
+  return { next: draft, notice: null };
+}
+
+function describeProvider(provider: string): string {
+  const text = provider.trim().toLowerCase();
+  switch (text) {
+    case 'auto':
+      return '自动按可用性与当前交易场所优先选择行情源（Gate/欧易优先，避免先等超时源）。';
+    case 'gate':
+      return '芝麻 Gate.io 公共永续 REST（本机直连稳定，推荐；ticker 与未收盘 K 线均为实时）。';
+    case 'okx':
+      return '欧易 OKX 公共永续行情（走 OKX 官方/镜像行情域名，由 OKX_BASE_URL 控制）。';
+    case 'binance':
+      return 'Binance USDⓈ-M 永续公共 REST（本机直连 api/fapi.binance.com 可能超时）。';
+    case 'bybit':
+      return 'Bybit 线性永续公共 REST（本机直连 api.bybit.com 可能超时）。';
+    case 'synthetic':
+      return '离线合成行情，仅用于离线演示与流程测试，不代表真实市场。';
+    default:
+      if (text.startsWith('ccxt:')) {
+        return `通过 ccxt 接入交易所「${text.slice(5)}」的合约行情（K 线、ticker、未收盘 K 线均走该所）。`;
+      }
+      return '支持 auto、okx、gate、binance、bybit、synthetic 或 ccxt:<交易所名>。';
+  }
+}
+
 function NumberInput({
   label,
   value,
@@ -133,6 +208,17 @@ function validateSettings(draft: AppSettings): string[] {
 
   range(strategy.min_confidence, 0, 100, '最低信号置信度');
   range(strategy.min_rr, 0.5, 10, '最低盈亏比');
+  if (strategy.target_rr !== undefined) {
+    range(strategy.target_rr, 0.1, 20, '目标盈亏比');
+  }
+  if (
+    Number.isFinite(strategy.min_rr)
+    && typeof strategy.target_rr === 'number'
+    && Number.isFinite(strategy.target_rr)
+    && strategy.target_rr < strategy.min_rr
+  ) {
+    errors.push('目标盈亏比不能小于最低盈亏比');
+  }
   range(strategy.swing_length, 1, 50, '摆动左右确认长度', true);
   range(strategy.equal_level_tolerance_atr, 0.01, 1, '等高低容差');
   range(strategy.order_block_lookback, 5, 200, '订单块回看长度', true);
@@ -158,8 +244,8 @@ function validateSettings(draft: AppSettings): string[] {
   range(execution.slippage_bps, 0, 200, '滑点（单边）');
   range(execution.funding_rate_bps, -100, 100, '资金费率（每周期）');
 
-  if (!['auto', 'okx', 'gate', 'binance', 'bybit', 'synthetic'].includes(data.provider)) {
-    errors.push('首选数据提供方不在支持范围内');
+  if (!isValidProvider(data.provider)) {
+    errors.push('首选数据提供方不在支持范围内（可选 auto / okx / gate / binance / bybit / synthetic 或 ccxt:<交易所名>，如 ccxt:okx、ccxt:bitget）');
   }
   return errors;
 }
@@ -171,16 +257,20 @@ export function Settings({ onSaved }: SettingsProps) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [rrNotice, setRrNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const load = () => {
     setLoading(true);
     setError(null);
+    setRrNotice(null);
     api
       .settings()
       .then((settings) => {
-        setSaved(settings);
-        setDraft(structuredClone(settings));
+        const aligned = alignStrategyRr(settings);
+        setSaved(aligned.next);
+        setDraft(structuredClone(aligned.next));
+        setRrNotice(aligned.notice);
       })
       .catch((reason: unknown) => setError(errorMessage(reason)))
       .finally(() => setLoading(false));
@@ -196,7 +286,18 @@ export function Settings({ onSaved }: SettingsProps) {
   const mutateStrategy = <K extends keyof AppSettings['strategy']>(
     key: K,
     value: AppSettings['strategy'][K],
-  ) => setDraft((current) => (current ? { ...current, strategy: { ...current.strategy, [key]: value } } : current));
+  ) =>
+    setDraft((current) => {
+      if (!current) return current;
+      const strategy = { ...current.strategy, [key]: value };
+      let next = { ...current, strategy };
+      if (key === 'min_rr' || key === 'target_rr') {
+        const aligned = alignStrategyRr(next);
+        next = aligned.next;
+        if (aligned.notice) setRrNotice(aligned.notice);
+      }
+      return next;
+    });
 
   const mutateExecution = <K extends keyof AppSettings['execution']>(
     key: K,
@@ -212,7 +313,13 @@ export function Settings({ onSaved }: SettingsProps) {
 
   const save = () => {
     if (!draft) return;
-    const validationErrors = validateSettings(draft);
+    const aligned = alignStrategyRr(draft);
+    const toSubmit = {
+      ...aligned.next,
+      data: { ...aligned.next.data, provider: aligned.next.data.provider.trim().toLowerCase() },
+    };
+    if (aligned.notice) setRrNotice(aligned.notice);
+    const validationErrors = validateSettings(toSubmit);
     if (validationErrors.length > 0) {
       setMessage(null);
       setError(`设置校验失败：${validationErrors.join('；')}。请修正后再保存。`);
@@ -222,11 +329,13 @@ export function Settings({ onSaved }: SettingsProps) {
     setError(null);
     setMessage(null);
     api
-      .saveSettings(draft)
+      .saveSettings(toSubmit)
       .then((next) => {
-        setSaved(next);
-        setDraft(structuredClone(next));
-        onSaved(next);
+        const result = alignStrategyRr(next);
+        setSaved(result.next);
+        setDraft(structuredClone(result.next));
+        if (result.notice) setRrNotice(result.notice);
+        onSaved(result.next);
         setMessage('设置已保存并立即生效。');
         window.setTimeout(() => setMessage(null), 3500);
       })
@@ -440,8 +549,24 @@ export function Settings({ onSaved }: SettingsProps) {
               max={10}
               step={0.1}
               suffix="R"
-              hint="按入场、止损与止盈距离计算。"
+              hint="按入场、止损与止盈距离计算；调高时目标盈亏比会自动对齐。"
             />
+            <NumberInput
+              label="目标盈亏比"
+              value={draft.strategy.target_rr ?? draft.strategy.min_rr}
+              onChange={(value) => mutateStrategy('target_rr', value)}
+              min={0.1}
+              max={20}
+              step={0.1}
+              suffix="R"
+              hint="止盈目标盈亏比；若低于最低盈亏比会自动对齐，防止信号被全部过滤。"
+            />
+            {rrNotice && (
+              <div className="inline-warning span-2" role="status">
+                <ShieldAlert size={15} />
+                {rrNotice}
+              </div>
+            )}
             <NumberInput
               label="摆动左右确认长度"
               value={draft.strategy.swing_length}
@@ -598,20 +723,60 @@ export function Settings({ onSaved }: SettingsProps) {
           />
           <div className="form-grid two">
             <label className="form-field">
-              <span>首选数据提供方</span>
+              <span>快捷选择数据源</span>
               <select
-                value={draft.data.provider}
-                onChange={(event) => mutateData('provider', event.target.value)}
+                value={
+                  PROVIDER_PRESETS.includes(draft.data.provider as (typeof PROVIDER_PRESETS)[number])
+                    ? draft.data.provider
+                    : '__custom__'
+                }
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value === '__custom__') return;
+                  mutateData('provider', value);
+                }}
               >
-                <option value="auto">自动（按可用性探测）</option>
+                <option value="gate">Gate.io 芝麻公共永续（当前默认，推荐）</option>
+                <option value="auto">自动（按可用性 + 当前交易场所优先）</option>
                 <option value="okx">欧易 OKX 公共永续（SWAP）</option>
-                <option value="gate">Gate.io 公共永续</option>
-                <option value="binance">Binance 公共永续</option>
-                <option value="bybit">Bybit 公共永续</option>
+                <option value="binance">Binance 公共永续（直连可能超时）</option>
+                <option value="bybit">Bybit 公共永续（直连可能超时）</option>
                 <option value="synthetic">离线合成行情</option>
+                <option value="__custom__">自定义 / ccxt 交易所（在下方输入或选择）</option>
               </select>
-              <small>优先通过交易所公共 REST 拉取真实永续合约 K 线。</small>
+              <small>选择后填入下方输入框；保存后对所有页面统一生效。</small>
             </label>
+            <label className="form-field">
+              <span>首选数据提供方（可自由输入 ccxt:&lt;交易所名&gt;）</span>
+              <input
+                type="text"
+                list="axiom-data-provider-options"
+                value={draft.data.provider}
+                placeholder="例如 gate、auto、ccxt:okx、ccxt:bitget"
+                onChange={(event) => mutateData('provider', event.target.value)}
+              />
+              <datalist id="axiom-data-provider-options">
+                {PROVIDER_PRESETS.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+                {COMMON_CCXT_PROVIDERS.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </datalist>
+              <small>{describeProvider(draft.data.provider)}</small>
+            </label>
+            <div className="data-source-note span-2">
+              <Server size={15} />
+              <p>
+                切换数据源保存后立即作用于行情、回测与模拟盘（后端自动重建行情链并清空旧缓存）。
+                <code>okx</code> 走官方/配置的 OKX 行情域名；Binance / Bybit 直连在本机可能超时；
+                <code>ccxt:&lt;交易所名&gt;</code> 可接任意 ccxt 支持的合约交易所（如 <code>ccxt:bitget</code>、<code>ccxt:bingx</code>、<code>ccxt:binanceusdm</code>）。
+              </p>
+            </div>
             <div className="span-2">
               <Toggle
                 checked={draft.data.fallback_synthetic}
