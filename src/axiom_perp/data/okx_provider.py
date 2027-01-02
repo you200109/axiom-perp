@@ -11,8 +11,10 @@ the dashboard candles can be served by OKX instead of Gate:
   contracts and is converted to base coin with ``ctVal * ctMult``.
 - ``fetch_spec``     : ``/api/v5/public/instruments`` (SWAP) filters, converted
   from contracts to base coin.
-- ``fetch_ticker``   : composed from 1H candles (24h high/low/change/volume)
-  and the current funding rate -- OKX has no ticker method in ``OkxClient``.
+- ``fetch_ticker``   : ``/api/v5/market/ticker`` last price + 24h high/low/
+  open/volume, mark price from ``/api/v5/public/mark-price`` and the current
+  funding rate; falls back to composing 24h fields from 1H candles when the
+  ticker endpoint is unavailable.
 - ``fetch_forming_bar`` : newest candle row (``confirm == 0``), display only.
 - ``fetch_funding_history`` : ``/api/v5/public/funding-rate-history``.
 
@@ -211,10 +213,68 @@ class OkxFuturesProvider:
             return 0.0
         return float(rows[-1].get("c") or 0.0)
 
+    @staticmethod
+    def _funding_rate(client: OkxClient, inst_id: str) -> float:
+        try:
+            return float(client.funding_rate(inst_id).get("funding_rate") or 0.0)
+        except OkxError:
+            return 0.0
+
+    @staticmethod
+    def _mark_price(client: OkxClient, inst_id: str, fallback: float) -> float:
+        """Mark price from ``/api/v5/public/mark-price``; last price on failure."""
+        try:
+            value = client.mark_price(inst_id, inst_type="SWAP").get("mark_price")
+            mark = float(value) if value is not None else 0.0
+        except OkxError:
+            return fallback
+        return mark if mark > 0 else fallback
+
     def fetch_ticker(self, symbol: str) -> dict[str, float]:
-        """Best-effort ticker composed from 1H candles + current funding rate."""
+        """Live ticker: ``/api/v5/market/ticker`` last price + 24h stats.
+
+        Falls back to the former 1H-candle composition when the ticker
+        endpoint is unavailable or returns no usable ``last`` price.
+        """
         client = self._get_client()
         inst_id = perp_inst_id(symbol)
+        try:
+            quote = client.ticker(inst_id)
+        except OkxError:
+            quote = None
+        last = float(quote.get("last") or 0.0) if quote else 0.0
+        if last > 0:
+            multiplier = self._multiplier(symbol)
+            # volCcy24h is base coin for SWAP; vol24h is contracts.
+            base_vol = float(quote.get("vol_ccy_24h") or 0.0)
+            if base_vol <= 0:
+                base_vol = float(quote.get("vol_24h") or 0.0) * multiplier
+            quote_vol = base_vol * last if base_vol > 0 else 0.0
+            open_24h = float(quote.get("open_24h") or 0.0)
+            high_24h = float(quote.get("high_24h") or 0.0) or last
+            low_24h = float(quote.get("low_24h") or 0.0) or last
+            funding = self._funding_rate(client, inst_id)
+            return {
+                "last": last,
+                "mark_price": self._mark_price(client, inst_id, last),
+                "index_price": 0.0,
+                "funding_rate": funding,
+                "change_percentage": (
+                    (last / open_24h - 1.0) * 100.0 if open_24h > 0 else 0.0
+                ),
+                "volume_24h": quote_vol,
+                "volume_24h_base": base_vol,
+                "volume_24h_quote": quote_vol,
+                "quanto_multiplier": multiplier,
+                "high_24h": high_24h,
+                "low_24h": low_24h,
+            }
+        return self._composed_ticker(client, inst_id, symbol)
+
+    def _composed_ticker(
+        self, client: OkxClient, inst_id: str, symbol: str
+    ) -> dict[str, float]:
+        """Fallback ticker composed from closed 1H candles + current funding."""
         try:
             hourly = client.candles(inst_id, bar="1H", limit=25)
         except OkxError as exc:
@@ -234,18 +294,12 @@ class OkxFuturesProvider:
         quote_vol = sum(float(row.get("volCcyQuote") or 0.0) for row in window)
         if quote_vol <= 0:
             quote_vol = base_vol * last
-        funding = 0.0
-        try:
-            funding = float(client.funding_rate(inst_id).get("funding_rate") or 0.0)
-        except OkxError:
-            pass
         return {
             "last": last,
-            # OKX mark/index price lives on a separate endpoint the client does
-            # not wrap; the last trade price is a safe stand-in for the header.
+            # Mark price needs its own endpoint; the last trade is the fallback.
             "mark_price": last,
             "index_price": 0.0,
-            "funding_rate": funding,
+            "funding_rate": self._funding_rate(client, inst_id),
             "change_percentage": ((last / first_open - 1.0) * 100.0) if first_open > 0 else 0.0,
             "volume_24h": quote_vol,
             "volume_24h_base": base_vol,
