@@ -124,3 +124,4 @@ class MarketDataService:
     @property
     def last_error(self) -> str | None:
         return self.provider.last_error
+
