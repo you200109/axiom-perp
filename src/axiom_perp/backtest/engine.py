@@ -396,7 +396,7 @@ class BacktestEngine:
                     continue
                 # Break-even move once the trade has reached its first R target.
                 risk_distance = position.risk_distance
-                if risk_distance > 0:
+                if risk_distance > 0 and float(request.break_even_after_r or 0.0) > 0:
                     move = request.break_even_after_r * risk_distance
                     favorable = (
                         position.unrealized_pnl(bar_high) if direction > 0 else position.unrealized_pnl(bar_low)

@@ -31,6 +31,31 @@ interface SettingsProps {
 }
 
 const PROVIDER_PRESETS = ['auto', 'okx', 'gate', 'binance', 'bybit', 'synthetic'] as const;
+
+type StrategyExtras = {
+  enabled_strategies?: string[];
+  break_even_after_r?: number;
+  pb_credit_trend_alignment?: boolean;
+};
+
+const STRATEGY_FAMILY_OPTIONS: Array<{
+  id: string;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'ifvg', label: 'IFVG 反转', hint: '当前默认启用，与 OTE 组成实证正期望组合。' },
+  { id: 'ote', label: 'OTE 黄金回调', hint: '当前正期望核心族（保留启用，唯一稳定正期望）。' },
+  {
+    id: 'smc',
+    label: 'SMC 结构反转（默认暂停）',
+    hint: '默认暂停：近期实证在 15m/1h/4h 均为负期望（胜率约 26.5%、avg -0.12R），拖累组合，可手动勾选开启。',
+  },
+  {
+    id: 'pb',
+    label: '回踩突破 PB（默认未启用）',
+    hint: '当前 pb_credit_trend_alignment=false 时 PB 最高置信度 68 < 最低置信度 70，恒为 0 信号；如开启请同步调低最低置信度或打开 pb_credit_trend_alignment。',
+  },
+];
 const CCXT_ID_PATTERN = /^[a-z0-9][a-z0-9_]{0,63}$/;
 
 const COMMON_CCXT_PROVIDERS = [
@@ -298,6 +323,22 @@ export function Settings({ onSaved }: SettingsProps) {
       }
       return next;
     });
+
+  const updateStrategyExtra = (patch: Partial<StrategyExtras>) =>
+    setDraft((current) => {
+      if (!current) return current;
+      const nextStrategy = { ...current.strategy, ...patch };
+      return { ...current, strategy: nextStrategy };
+    });
+
+  const toggleStrategyFamily = (family: string, enabled: boolean) => {
+    const currentEnabled =
+      (draft?.strategy as StrategyExtras | undefined)?.enabled_strategies ?? [];
+    const merged = enabled
+      ? Array.from(new Set([...currentEnabled, family]))
+      : currentEnabled.filter((item) => item !== family);
+    updateStrategyExtra({ enabled_strategies: merged });
+  };
 
   const mutateExecution = <K extends keyof AppSettings['execution']>(
     key: K,
@@ -634,6 +675,48 @@ export function Settings({ onSaved }: SettingsProps) {
               suffix="ATR"
               hint=">0 时用入场 K 线 ATR × 倍数从最优价回撤追踪止损；0 关闭。默认 3.0。"
             />
+            <NumberInput
+              label="保本触发阈值（R）"
+              value={(draft.strategy as StrategyExtras).break_even_after_r ?? 1.0}
+              onChange={(value) => updateStrategyExtra({ break_even_after_r: value })}
+              min={0}
+              max={20}
+              step={0.5}
+              suffix="R"
+              hint="浮盈达到该 R 倍数后把止损推到入场价；0 表示关闭保本。默认 2.0（避免过早推保本砍胜率）。"
+            />
+            <div className="form-field span-2">
+              <span>启用策略族（默认启用 IFVG + OTE）</span>
+              <div className="strategy-family-grid">
+                {STRATEGY_FAMILY_OPTIONS.map((item) => {
+                  const enabledList = (draft.strategy as StrategyExtras).enabled_strategies ?? [];
+                  const isChecked = enabledList.includes(item.id);
+                  return (
+                    <Toggle
+                      key={item.id}
+                      checked={isChecked}
+                      onChange={(checked) => toggleStrategyFamily(item.id, checked)}
+                      label={item.label}
+                      description={item.hint}
+                    />
+                  );
+                })}
+              </div>
+              <small>
+                当前默认策略族：OTE 为当前正期望核心族（保留启用）；SMC 默认暂停（15m/1h/4h 实测均为负期望）；PB 默认未启用（当前 pb_credit_trend_alignment=false 时最高置信度 68 低于最低置信度 70，不产生信号）。SMC / PB 均可手动勾选开启，保存后立即生效并写入 settings.json（保存其它设置时也会原样保留当前 enabled_strategies 勾选状态）。建议至少启用一族，全不勾将不产生策略信号。
+              </small>
+              {((draft.strategy as StrategyExtras).enabled_strategies ?? []).length === 0 && (
+                <small className="tone-negative">当前未勾选任何策略族，保存后将不会产生策略信号。</small>
+              )}
+            </div>
+            <div className="span-2">
+              <Toggle
+                checked={Boolean((draft.strategy as StrategyExtras).pb_credit_trend_alignment)}
+                onChange={(value) => updateStrategyExtra({ pb_credit_trend_alignment: value })}
+                label="PB 计入趋势对齐置信度（pb_credit_trend_alignment）"
+                description="默认关闭时 PB 最高置信度为 68，低于最低置信度 70 不会产生信号；开启后 PB 才有望达到置信度门槛（仍需通过策略闸门评估）。"
+              />
+            </div>
           </div>
         </Card>
 

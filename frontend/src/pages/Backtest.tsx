@@ -389,7 +389,7 @@ export function Backtest({ symbol, timeframe, refreshToken }: BacktestProps) {
                     {result.trades.slice(-100).reverse().map((trade) => (
                       <tr key={trade.id}>
                         <td>
-                          <Badge tone={trade.side === 'long' ? 'positive' : 'negative'}>
+                          <Badge tone="neutral" className="badge-side-red">
                             {trade.side === 'long' ? '做多' : '做空'}
                           </Badge>
                         </td>

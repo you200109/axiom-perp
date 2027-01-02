@@ -597,6 +597,12 @@ code,
 }
 
 /* 用户指定：「做多」「做空」文字/标签统一深红色标记（不影响 K 线涨跌颜色） */
+.strategy-family-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px 16px;
+}
+
 .badge-side-red,
 .badge.badge-side-red {
   color: #d32f2f;

@@ -264,8 +264,8 @@ def _signal_lifecycle(
                     current_stop = min(current_stop, entry_price)
 
         if trail_mult > 0 and trailing_atr_val > 0:
-            best = max_favorable if max_favorable > 0 else entry_price
-            if (direction > 0 and bar_high > best) or (direction < 0 and bar_low < best):
+            best = max_favorable
+            if best <= 0 or (bar_high > best if direction > 0 else bar_low < best):
                 best = bar_high if direction > 0 else bar_low
             max_favorable = best
             if direction > 0:

@@ -477,7 +477,7 @@ export function Paper({ settings, refreshToken, onMarketChange }: PaperProps) {
                       <tr key={`${position.symbol}-${position.side}-${index}`}>
                         <td><strong>{position.symbol}</strong></td>
                         <td>
-                          <Badge tone={position.side === 'long' ? 'positive' : 'negative'}>
+                          <Badge tone="neutral" className="badge-side-red">
                             {position.side === 'long' ? '做多' : '做空'}
                           </Badge>
                         </td>
@@ -551,7 +551,7 @@ export function Paper({ settings, refreshToken, onMarketChange }: PaperProps) {
                             <td>{time ? formatDateTime(time) : '—'}</td>
                             <td><strong>{stringField(order, 'symbol')}</strong></td>
                             <td>
-                              <Badge tone={side === 'buy' || side === 'long' ? 'positive' : 'negative'}>
+                              <Badge tone="neutral" className="badge-side-red">
                                 {side === 'buy' || side === 'long' ? '买入' : side === 'sell' || side === 'short' ? '卖出' : side}
                               </Badge>
                             </td>
@@ -597,7 +597,7 @@ export function Paper({ settings, refreshToken, onMarketChange }: PaperProps) {
                           <td>{exitTime ? formatDateTime(exitTime) : '—'}</td>
                           <td><strong>{stringField(trade, 'symbol')}</strong></td>
                           <td>
-                            <Badge tone={side === 'long' ? 'positive' : 'negative'}>
+                            <Badge tone="neutral" className="badge-side-red">
                               {side === 'long' ? '做多' : side === 'short' ? '做空' : side}
                             </Badge>
                           </td>
