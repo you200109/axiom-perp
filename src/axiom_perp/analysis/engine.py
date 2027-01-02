@@ -6,6 +6,7 @@ backtester can replay history bar-by-bar without leaking future information.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -116,6 +117,22 @@ class SMCEngine:
 
     def __init__(self, strategy: StrategyConfig | None = None) -> None:
         self.config = strategy or StrategyConfig()
+        self._refresh_config_cache()
+
+    def _refresh_config_cache(self) -> None:
+        """Hoist config attributes read inside the per-bar loop."""
+        cfg = self.config
+        self._eff_target_rr = max(float(cfg.target_rr), float(cfg.min_rr))
+        self._min_rr = float(cfg.min_rr)
+        self._min_conf = float(cfg.min_confidence)
+        self._ote_max_age = max(1, int(cfg.ote_max_age_bars))
+        self._pb_credit_trend = bool(cfg.pb_credit_trend_alignment)
+        self._sweep_lookback = max(1, int(cfg.sweep_lookback))
+        self._ob_lookback = max(1, int(cfg.order_block_lookback))
+        self._vp_structure_lookback = max(0, int(cfg.vp_structure_lookback))
+        self._stop_buffer_atr = cfg.stop_buffer_atr
+        self._equal_level_tolerance = cfg.equal_level_tolerance_atr
+        self._enabled_strategies = {str(name).lower() for name in cfg.enabled_strategies}
 
     # ------------------------------------------------------------------ helpers
     def _build_signal(
@@ -133,22 +150,22 @@ class SMCEngine:
     ) -> Signal | None:
         """Assemble a signal when it passes the configured quality gates."""
         risk = abs(entry - stop)
-        if risk <= 0 or not np.isfinite(risk) or not np.isfinite(entry):
+        if risk <= 0 or not math.isfinite(risk) or not math.isfinite(entry):
             return None
         direction = 1.0 if side == "long" else -1.0
         # min_rr is a *floor* on the reward/risk ratio, so the take-profit is
         # placed at max(target_rr, min_rr) stop distances.  Placing it at
         # target_rr alone made ``rr`` identically ``target_rr`` and a min_rr
         # above target_rr silently rejected every candidate (rr < min_rr).
-        effective_target_rr = max(float(self.config.target_rr), float(self.config.min_rr))
-        target = entry + direction * risk * effective_target_rr
-        confidence = STRATEGY_BASE_CONFIDENCE.get(strategy, 20.0) + sum(
-            CONFIDENCE_WEIGHTS.get(key, 0.0) for key in factors
-        )
+        target = entry + direction * risk * self._eff_target_rr
+        confidence = STRATEGY_BASE_CONFIDENCE.get(strategy, 20.0)
+        weights = CONFIDENCE_WEIGHTS
+        for key in factors:
+            confidence += weights.get(key, 0.0)
         confidence = float(min(99.0, max(0.0, confidence)))
         # The ratio is measured from the prices actually set, not assumed.
         rr = safe_div(abs(target - entry), risk, 0.0)
-        if rr + RR_EPS < float(self.config.min_rr) or confidence < self.config.min_confidence:
+        if rr + RR_EPS < self._min_rr or confidence < self._min_conf:
             return None
         return Signal(
             id=f"sig-{index}-{strategy}",
@@ -167,16 +184,15 @@ class SMCEngine:
 
     def _order_block_for_break(
         self,
-        candles: pd.DataFrame,
+        open_: list[float] | np.ndarray,
+        close_: list[float] | np.ndarray,
+        high: list[float] | np.ndarray,
+        low: list[float] | np.ndarray,
         break_index: int,
         side: str,
     ) -> tuple[int, float, float] | None:
         """Locate the last opposite-coloured candle before a structural break."""
-        open_ = candles["open"].to_numpy()
-        close_ = candles["close"].to_numpy()
-        high = candles["high"].to_numpy()
-        low = candles["low"].to_numpy()
-        start = max(0, break_index - max(1, int(self.config.order_block_lookback)))
+        start = max(0, break_index - self._ob_lookback)
         for index in range(break_index - 1, start - 1, -1):
             is_down = close_[index] < open_[index]
             if side == "bullish" and is_down:
@@ -209,9 +225,14 @@ class SMCEngine:
         for gap in fvgs.gaps:
             if gap.confirmed_index > index:
                 continue
-            if gap.effective_side_at(index) != side:
-                continue
-            if gap.status_at(index) not in {"open", "filled", "inverted"}:
+            inverted = gap.inverted_index
+            is_inverted = inverted is not None and inverted <= index
+            if not is_inverted:
+                inv = gap.invalidated_index
+                if inv is not None and inv <= index:
+                    continue
+            effective = ("bearish" if gap.side == "bullish" else "bullish") if is_inverted else gap.side
+            if effective != side:
                 continue
             if gap.bottom <= block.top and gap.top >= block.bottom:
                 return gap
@@ -255,6 +276,23 @@ class SMCEngine:
             min_strength=self.config.vp_divergence_min_strength
         )
         profile_series: list[VolumeProfilePoint] = []
+        profiles = profile_calc.series(ts, high, low, close, volume)
+
+        # Python lists keep per-bar scalar access free of numpy scalar boxing.
+        ts_l = ts.tolist()
+        open_l = open_.tolist()
+        high_l = high.tolist()
+        low_l = low.tolist()
+        close_l = close.tolist()
+        volume_l = volume.tolist()
+        atr_l = [value if math.isfinite(value) else 0.0 for value in atr.tolist()]
+        ema_fast_l = ema_fast.tolist()
+        ema_slow_l = ema_slow.tolist()
+        deltas_l = deltas.tolist()
+        avg_volume_l = avg_volume[:total].tolist()
+        vol_ratio_l = [
+            safe_div(volume_l[i], avg_volume_l[i], 1.0) for i in range(total)
+        ]
 
         left = max(1, int(self.config.swing_length))
         right = left
@@ -269,6 +307,7 @@ class SMCEngine:
         fvg_tracker = FVGTracker()
         ob_tracker = OrderBlockTracker()
         liquidity = LiquidityTracker()
+        liquidity.set_tolerance(self._equal_level_tolerance)
         ote = OTECalculator()
         ote.set_ratios(self.config.ote_start, self.config.ote_end)
 
@@ -276,15 +315,18 @@ class SMCEngine:
         last_event: StructureEvent | None = None
         last_signal_index: dict[str, int] = {}
         used_gaps: dict[str, int] = {}
+        cooldown = max(0, int(self.config.signal_cooldown_bars))
+        stop_buffer_atr = self._stop_buffer_atr
+        enabled_strategies = self._enabled_strategies
 
         for index in range(total):
-            bar_ts = int(ts[index])
-            bar_high = float(high[index])
-            bar_low = float(low[index])
-            bar_close = float(close[index])
-            bar_open = float(open_[index])
-            atr_value = float(atr[index]) if np.isfinite(atr[index]) else 0.0
-            buffer = self.config.stop_buffer_atr * atr_value
+            bar_ts = ts_l[index]
+            bar_high = high_l[index]
+            bar_low = low_l[index]
+            bar_close = close_l[index]
+            bar_open = open_l[index]
+            atr_value = atr_l[index]
+            buffer = stop_buffer_atr * atr_value
 
             confirmed = pivot_by_confirm.get(index)
             divergence: DeltaDivergence | None = None
@@ -294,11 +336,13 @@ class SMCEngine:
                     index=pivot_index,
                     confirmed_index=index,
                     kind=kind,
-                    price=float(high[pivot_index] if kind == "high" else low[pivot_index]),
-                    ts=int(ts[pivot_index]),
+                    price=high_l[pivot_index] if kind == "high" else low_l[pivot_index],
+                    ts=ts_l[pivot_index],
+                )
+                prior = self._last_swing_of_kind(
+                    structure.swings, "low" if kind == "high" else "high"
                 )
                 structure.add_swing(swing)
-                liquidity.set_tolerance(self.config.equal_level_tolerance_atr)
                 liquidity.add_swing(swing, atr_value)
                 divergence = divergence_tracker.add_swing(
                     kind=kind,
@@ -310,22 +354,22 @@ class SMCEngine:
                 )
 
                 if kind == "high":
-                    prior_low = self._last_swing_of_kind(structure.swings[:-1], "low")
-                    if prior_low is not None:
+                    if prior is not None:
                         ote.add_bullish(
-                            prior_low.price, swing.price, index, bar_ts, prior_low.index
+                            prior.price, swing.price, index, bar_ts, prior.index
                         )
                 else:
-                    prior_high = self._last_swing_of_kind(structure.swings[:-1], "high")
-                    if prior_high is not None:
+                    if prior is not None:
                         ote.add_bearish(
-                            prior_high.price, swing.price, index, bar_ts, prior_high.index
+                            prior.price, swing.price, index, bar_ts, prior.index
                         )
 
             event = structure.update(index, bar_ts, bar_close)
             if event is not None:
                 last_event = event
-                found = self._order_block_for_break(candles, index, event.side)
+                found = self._order_block_for_break(
+                    open_l, close_l, high_l, low_l, index, event.side
+                )
                 if found is not None:
                     ob_index, ob_bottom, ob_top = found
                     displacement = abs(bar_close - bar_open) / max(atr_value, 1e-9)
@@ -340,34 +384,30 @@ class SMCEngine:
                     block.start_index = ob_index
 
             if index >= 2:
-                if bar_low > float(high[index - 2]):
-                    ratio = safe_div(float(volume[index]), float(avg_volume[index]), 1.0)
+                if bar_low > high_l[index - 2]:
                     fvg_tracker.add(
                         "bullish",
-                        float(high[index - 2]),
+                        high_l[index - 2],
                         bar_low,
                         index,
                         bar_ts,
-                        ratio,
+                        vol_ratio_l[index],
                     )
-                elif bar_high < float(low[index - 2]):
-                    ratio = safe_div(float(volume[index]), float(avg_volume[index]), 1.0)
+                elif bar_high < low_l[index - 2]:
                     fvg_tracker.add(
                         "bearish",
                         bar_high,
-                        float(low[index - 2]),
+                        low_l[index - 2],
                         index,
                         bar_ts,
-                        ratio,
+                        vol_ratio_l[index],
                     )
 
             fvg_tracker.update(index, bar_high, bar_low, bar_close)
             ob_tracker.update(index, bar_high, bar_low)
             liquidity.update(index, bar_ts, bar_high, bar_low, bar_close)
 
-            profile = profile_calc.snapshot(
-                index, ts, high, low, close, volume, with_rows=False
-            )
+            profile = profiles[index]
             if profile is not None:
                 profile_series.append(
                     VolumeProfilePoint(
@@ -387,23 +427,23 @@ class SMCEngine:
                 low=bar_low,
                 close=bar_close,
                 open_=bar_open,
-                prev_close=float(close[index - 1]) if index > 0 else bar_close,
+                prev_close=close_l[index - 1] if index > 0 else bar_close,
                 atr=atr_value,
                 buffer=buffer,
-                volume_ratio=safe_div(float(volume[index]), float(avg_volume[index]), 1.0),
-                delta=float(deltas[index]),
+                volume_ratio=vol_ratio_l[index],
+                delta=deltas_l[index],
                 profile=profile,
                 divergence=divergence,
-                ema_fast=float(ema_fast[index]),
-                ema_slow=float(ema_slow[index]),
+                ema_fast=ema_fast_l[index],
+                ema_slow=ema_slow_l[index],
                 structure=structure,
                 last_event=last_event,
                 fvgs=fvg_tracker,
                 blocks=ob_tracker,
                 liquidity=liquidity,
                 ote=ote,
+                enabled=enabled_strategies,
             )
-            cooldown = max(0, int(self.config.signal_cooldown_bars))
             if signal is not None:
                 key = f"{signal.strategy}:{signal.side}"
                 previous = last_signal_index.get(key)
@@ -495,15 +535,17 @@ class SMCEngine:
         blocks: OrderBlockTracker,
         liquidity: LiquidityTracker,
         ote: OTECalculator,
+        enabled: set[str] | None = None,
     ) -> Signal | None:
         """Score every strategy family for the current bar and return the best setup."""
         candidates: list[Signal] = []
-        enabled = {str(name).lower() for name in self.config.enabled_strategies}
+        if enabled is None:
+            enabled = {str(name).lower() for name in self.config.enabled_strategies}
         bullish_bias = bool(
-            np.isfinite(ema_fast) and np.isfinite(ema_slow) and ema_fast > ema_slow
+            math.isfinite(ema_fast) and math.isfinite(ema_slow) and ema_fast > ema_slow
         )
         bearish_bias = bool(
-            np.isfinite(ema_fast) and np.isfinite(ema_slow) and ema_fast < ema_slow
+            math.isfinite(ema_fast) and math.isfinite(ema_slow) and ema_fast < ema_slow
         )
         # Premium/discount position within the recent dealing range (same
         # logic as ``_premium_discount``): a light confluence factor for the
@@ -632,7 +674,7 @@ class SMCEngine:
         event = structure.events[-1] if structure.events else None
         if event is None or event.index != index or event.kind != "CHoCH":
             return out
-        window = max(1, int(self.config.sweep_lookback))
+        window = self._sweep_lookback
         expected_raid = "bullish" if event.side == "bullish" else "bearish"
         sweep = None
         for candidate in reversed(liquidity.sweeps):
@@ -707,56 +749,82 @@ class SMCEngine:
         for shorts); a lone retest stays filtered out.
         """
         out: list[Signal] = []
+        min_conf = self._min_conf
+        weights = CONFIDENCE_WEIGHTS
+        base = STRATEGY_BASE_CONFIDENCE["ifvg"]
+        has_volume = volume_ratio > 1.15
         for gap in fvgs.gaps:
-            if gap.confirmed_index > index:
+            inv = gap.inverted_index
+            if inv is None or inv > index:
                 continue
-            if gap.status_at(index) != "inverted":
-                continue
-            effective = gap.effective_side_at(index)
             if not (low <= gap.top and high >= gap.bottom):
                 continue
-            if effective == "bullish" and close > gap.top:
+            if gap.side == "bearish":
+                # Bearish gap inverted to bullish support: long only when the
+                # close reclaims the top of the gap.
+                if close <= gap.top:
+                    continue
                 side = "long"
                 stop = gap.bottom - buffer
+                flags = (bullish_bias, structure_trend == "bullish", price_zone == "discount", has_volume)
+                if base + 12.0 + (
+                    weights["trend_alignment"] if flags[0] else 0.0
+                ) + (
+                    weights["structure_bos"] if flags[1] else 0.0
+                ) + (
+                    weights["premium_discount"] if flags[2] else 0.0
+                ) + (weights["volume"] if flags[3] else 0.0) < min_conf:
+                    continue
                 reasons = [
                     "回踩 IFVG 缺口获得支撑（缺口反向确认）",
                     "收盘重新站上缺口上沿",
                 ]
                 factors = ["fvg"]
-                if bullish_bias:
+                if flags[0]:
                     reasons.append("均线方向一致（多头）")
                     factors.append("trend_alignment")
-                if structure_trend == "bullish":
+                if flags[1]:
                     reasons.append("市场结构偏多（高点低点上移）")
                     factors.append("structure_bos")
-                if price_zone == "discount":
+                if flags[2]:
                     reasons.append("位于交易区间折价区，利于低吸")
                     factors.append("premium_discount")
-                if volume_ratio > 1.15:
+                if flags[3]:
                     factors.append("volume")
                     reasons.append("成交量放大")
-            elif effective == "bearish" and close < gap.bottom:
+            else:
+                # Original bullish polarity inverted to bearish resistance and
+                # only a close back below the gap low is a short trigger.
+                if close >= gap.bottom:
+                    continue
                 side = "short"
                 stop = gap.top + buffer
+                flags = (bearish_bias, structure_trend == "bearish", price_zone == "premium", has_volume)
+                if base + 12.0 + (
+                    weights["trend_alignment"] if flags[0] else 0.0
+                ) + (
+                    weights["structure_bos"] if flags[1] else 0.0
+                ) + (
+                    weights["premium_discount"] if flags[2] else 0.0
+                ) + (weights["volume"] if flags[3] else 0.0) < min_conf:
+                    continue
                 reasons = [
                     "回踩 IFVG 缺口受阻（缺口反向确认）",
                     "收盘重新跌破缺口下沿",
                 ]
                 factors = ["fvg"]
-                if bearish_bias:
+                if flags[0]:
                     reasons.append("均线方向一致（空头）")
                     factors.append("trend_alignment")
-                if structure_trend == "bearish":
+                if flags[1]:
                     reasons.append("市场结构偏空（高点低点下移）")
                     factors.append("structure_bos")
-                if price_zone == "premium":
+                if flags[2]:
                     reasons.append("位于交易区间溢价区，利于高空")
                     factors.append("premium_discount")
-                if volume_ratio > 1.15:
+                if flags[3]:
                     factors.append("volume")
                     reasons.append("成交量放大")
-            else:
-                continue
             signal = self._build_signal(
                 index=index,
                 ts=ts,
@@ -800,85 +868,118 @@ class SMCEngine:
         band) to become actionable.
         """
         out: list[Signal] = []
-        max_age = max(1, int(self.config.ote_max_age_bars))
+        max_age = self._ote_max_age
+        min_conf = self._min_conf
+        weights = CONFIDENCE_WEIGHTS
+        base = STRATEGY_BASE_CONFIDENCE["ote"]
+        has_volume = volume_ratio > 1.15
+        trend = structure.trend
         zone = ote.latest("bullish")
         if zone is not None and zone.end_index <= index and index - zone.end_index <= max_age:
             leg = zone.impulse_high - zone.impulse_low
             if leg > atr * 1.5 and low <= zone.high and high >= zone.low:
-                if structure.trend in {"bullish", "neutral"}:
-                    stop = min(zone.low, zone.impulse_low) - buffer
-                    reasons = [
-                        f"价格进入 OTE 回调区 {zone.low:.2f}-{zone.high:.2f}",
-                        "0.618-0.79 斐波那契最优入场带",
-                    ]
-                    factors = ["ote"]
-                    if volume_ratio > 1.15:
-                        factors.append("volume")
-                        reasons.append("成交量放大")
-                    if bullish_bias:
-                        factors.append("trend_alignment")
-                        reasons.append("均线方向一致（多头）")
-                    if structure.trend == "bullish":
-                        factors.append("structure_bos")
-                        reasons.append("市场结构偏多（高点低点上移）")
-                    if price_zone == "discount":
-                        factors.append("premium_discount")
-                        reasons.append("位于交易区间折价区，利于低吸")
-                    if self._band_has_fvg(fvgs, zone.low, zone.high, "bullish", index):
-                        factors.append("fvg")
-                        reasons.append("回调带内存在未失效 FVG，共振")
-                    signal = self._build_signal(
-                        index=index,
-                        ts=ts,
-                        side="long",
-                        strategy="ote",
-                        entry=close,
-                        stop=stop,
-                        reasons=reasons,
-                        factors=factors,
-                        meta={"zone_low": zone.low, "zone_high": zone.high},
-                    )
-                    if signal is not None:
-                        out.append(signal)
+                if trend in {"bullish", "neutral"}:
+                    flags = (has_volume, bullish_bias, trend == "bullish", price_zone == "discount")
+                    conf = base + 12.0 + (
+                        weights["volume"] if flags[0] else 0.0
+                    ) + (
+                        weights["trend_alignment"] if flags[1] else 0.0
+                    ) + (
+                        weights["structure_bos"] if flags[2] else 0.0
+                    ) + (weights["premium_discount"] if flags[3] else 0.0)
+                    has_fvg = False
+                    if conf + weights["fvg"] >= min_conf:
+                        has_fvg = self._band_has_fvg(
+                            fvgs, zone.low, zone.high, "bullish", index
+                        )
+                    if conf + (weights["fvg"] if has_fvg else 0.0) >= min_conf:
+                        stop = min(zone.low, zone.impulse_low) - buffer
+                        reasons = [
+                            f"价格进入 OTE 回调区 {zone.low:.2f}-{zone.high:.2f}",
+                            "0.618-0.79 斐波那契最优入场带",
+                        ]
+                        factors = ["ote"]
+                        if flags[0]:
+                            factors.append("volume")
+                            reasons.append("成交量放大")
+                        if flags[1]:
+                            factors.append("trend_alignment")
+                            reasons.append("均线方向一致（多头）")
+                        if flags[2]:
+                            factors.append("structure_bos")
+                            reasons.append("市场结构偏多（高点低点上移）")
+                        if flags[3]:
+                            factors.append("premium_discount")
+                            reasons.append("位于交易区间折价区，利于低吸")
+                        if has_fvg:
+                            factors.append("fvg")
+                            reasons.append("回调带内存在未失效 FVG，共振")
+                        signal = self._build_signal(
+                            index=index,
+                            ts=ts,
+                            side="long",
+                            strategy="ote",
+                            entry=close,
+                            stop=stop,
+                            reasons=reasons,
+                            factors=factors,
+                            meta={"zone_low": zone.low, "zone_high": zone.high},
+                        )
+                        if signal is not None:
+                            out.append(signal)
         zone = ote.latest("bearish")
         if zone is not None and zone.end_index <= index and index - zone.end_index <= max_age:
             leg = zone.impulse_high - zone.impulse_low
             if leg > atr * 1.5 and high >= zone.low and low <= zone.high:
-                if structure.trend in {"bearish", "neutral"}:
-                    stop = max(zone.high, zone.impulse_high) + buffer
-                    reasons = [
-                        f"价格进入 OTE 回调区 {zone.low:.2f}-{zone.high:.2f}",
-                        "0.618-0.79 斐波那契最优入场带（做空镜像）",
-                    ]
-                    factors = ["ote"]
-                    if volume_ratio > 1.15:
-                        factors.append("volume")
-                        reasons.append("成交量放大")
-                    if bearish_bias:
-                        factors.append("trend_alignment")
-                        reasons.append("均线方向一致（空头）")
-                    if structure.trend == "bearish":
-                        factors.append("structure_bos")
-                        reasons.append("市场结构偏空（高点低点下移）")
-                    if price_zone == "premium":
-                        factors.append("premium_discount")
-                        reasons.append("位于交易区间溢价区，利于高空")
-                    if self._band_has_fvg(fvgs, zone.low, zone.high, "bearish", index):
-                        factors.append("fvg")
-                        reasons.append("回调带内存在未失效 FVG，共振")
-                    signal = self._build_signal(
-                        index=index,
-                        ts=ts,
-                        side="short",
-                        strategy="ote",
-                        entry=close,
-                        stop=stop,
-                        reasons=reasons,
-                        factors=factors,
-                        meta={"zone_low": zone.low, "zone_high": zone.high},
-                    )
-                    if signal is not None:
-                        out.append(signal)
+                if trend in {"bearish", "neutral"}:
+                    flags = (has_volume, bearish_bias, trend == "bearish", price_zone == "premium")
+                    conf = base + 12.0 + (
+                        weights["volume"] if flags[0] else 0.0
+                    ) + (
+                        weights["trend_alignment"] if flags[1] else 0.0
+                    ) + (
+                        weights["structure_bos"] if flags[2] else 0.0
+                    ) + (weights["premium_discount"] if flags[3] else 0.0)
+                    has_fvg = False
+                    if conf + weights["fvg"] >= min_conf:
+                        has_fvg = self._band_has_fvg(
+                            fvgs, zone.low, zone.high, "bearish", index
+                        )
+                    if conf + (weights["fvg"] if has_fvg else 0.0) >= min_conf:
+                        stop = max(zone.high, zone.impulse_high) + buffer
+                        reasons = [
+                            f"价格进入 OTE 回调区 {zone.low:.2f}-{zone.high:.2f}",
+                            "0.618-0.79 斐波那契最优入场带（做空镜像）",
+                        ]
+                        factors = ["ote"]
+                        if flags[0]:
+                            factors.append("volume")
+                            reasons.append("成交量放大")
+                        if flags[1]:
+                            factors.append("trend_alignment")
+                            reasons.append("均线方向一致（空头）")
+                        if flags[2]:
+                            factors.append("structure_bos")
+                            reasons.append("市场结构偏空（高点低点下移）")
+                        if flags[3]:
+                            factors.append("premium_discount")
+                            reasons.append("位于交易区间溢价区，利于高空")
+                        if has_fvg:
+                            factors.append("fvg")
+                            reasons.append("回调带内存在未失效 FVG，共振")
+                        signal = self._build_signal(
+                            index=index,
+                            ts=ts,
+                            side="short",
+                            strategy="ote",
+                            entry=close,
+                            stop=stop,
+                            reasons=reasons,
+                            factors=factors,
+                            meta={"zone_low": zone.low, "zone_high": zone.high},
+                        )
+                        if signal is not None:
+                            out.append(signal)
         return out
 
     @staticmethod
@@ -887,11 +988,10 @@ class SMCEngine:
     ) -> bool:
         """True when a live same-side FVG overlaps the ``[low, high]`` band."""
         for gap in fvgs.gaps:
-            if gap.confirmed_index > index:
+            inv = gap.invalidated_index
+            if inv is not None and inv <= index:
                 continue
-            if gap.effective_side_at(index) != side:
-                continue
-            if gap.status_at(index) not in {"open", "filled"}:
+            if gap.confirmed_index > index or gap.side != side:
                 continue
             if gap.bottom <= high and gap.top >= low:
                 return True
@@ -932,7 +1032,7 @@ class SMCEngine:
                 f"订单块 {block.bottom:.2f}-{block.top:.2f} 回踩确认",
             ]
             factors = ["order_block", "structure_bos"]
-            if self.config.pb_credit_trend_alignment:
+            if self._pb_credit_trend:
                 factors.append("trend_alignment")
                 reasons.append("均线方向一致（多头）")
             if volume_ratio > 1.15:
@@ -973,7 +1073,7 @@ class SMCEngine:
                 f"订单块 {block.bottom:.2f}-{block.top:.2f} 回踩确认（做空）",
             ]
             factors = ["order_block", "structure_bos"]
-            if self.config.pb_credit_trend_alignment:
+            if self._pb_credit_trend:
                 factors.append("trend_alignment")
                 reasons.append("均线方向一致（空头）")
             if volume_ratio > 1.15:
@@ -1037,7 +1137,7 @@ class SMCEngine:
         poc = float(profile.poc)
         vah = float(profile.vah)
         val = float(profile.val)
-        choch_window = max(0, int(self.config.vp_structure_lookback))
+        choch_window = self._vp_structure_lookback
         base_meta = {"poc": round(poc, 8), "vah": round(vah, 8), "val": round(val, 8)}
 
         # (A) Regular delta divergence confirmed on this bar at a discount / premium.

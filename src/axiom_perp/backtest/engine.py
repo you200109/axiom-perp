@@ -267,12 +267,22 @@ class BacktestEngine:
         closes = candles["close"].to_numpy(dtype="float64")
         timestamps = candles["ts"].to_numpy(dtype="int64")
         atr_series = wilder_atr(highs, lows, closes, 14) if request.trailing_stop_atr > 0 else None
-        benchmark_base = float(closes[0]) if len(closes) else 0.0
+        highs_l = highs.tolist()
+        lows_l = lows.tolist()
+        opens_l = opens.tolist()
+        closes_l = closes.tolist()
+        timestamps_l = timestamps.tolist()
+        atr_l = atr_series.tolist() if atr_series is not None else None
+        benchmark_base = closes_l[0] if closes_l else 0.0
         both_hit = 0
         current_day: int | None = None
+        # Running peak of appended (rounded) equity-curve points: the ledger's
+        # drawdown_pct rescans the whole curve each bar (O(n^2) over a run),
+        # while this keeps the exact same max() over the same values in O(1).
+        curve_peak = request.starting_equity
 
         for index in range(len(candles)):
-            ts = int(timestamps[index])
+            ts = timestamps_l[index]
             day_id = ts // 86_400_000
             if day_id != current_day:
                 current_day = day_id
@@ -288,10 +298,10 @@ class BacktestEngine:
                         state.kill_switch = False
                         state.kill_reason = ""
                         state.halt_kind = ""
-            bar_open = float(opens[index])
-            bar_high = float(highs[index])
-            bar_low = float(lows[index])
-            bar_close = float(closes[index])
+            bar_open = opens_l[index]
+            bar_high = highs_l[index]
+            bar_low = lows_l[index]
+            bar_close = closes_l[index]
 
             # 1) Fill the orders that were queued on the previous bar.
             for signal in pending:
@@ -333,7 +343,7 @@ class BacktestEngine:
                     signal_id=signal.id,
                     confidence=signal.confidence,
                     reasons=list(signal.reasons),
-                    trailing_atr=float(atr_series[index]) if atr_series is not None and index < len(atr_series) else 0.0,
+                    trailing_atr=float(atr_l[index]) if atr_l is not None and index < len(atr_l) else 0.0,
                 )
             pending.clear()
 
@@ -434,7 +444,23 @@ class BacktestEngine:
             benchmark = None
             if request.benchmark and benchmark_base > 0:
                 benchmark = request.starting_equity * (bar_close / benchmark_base)
-            point = ledger.snapshot(ts, benchmark)
+            # Inline Ledger.snapshot with an O(1) drawdown (identical values:
+            # same peak over already-rounded curve points, same rounding).
+            ledger._last_snapshot_ts = ts
+            ledger._last_snapshot_benchmark = benchmark
+            current_equity = ledger.equity
+            peak = max(curve_peak, request.starting_equity, current_equity)
+            drawdown = safe_div(peak - current_equity, peak, 0.0) * 100.0
+            point = {
+                "time": ts,
+                "equity": round(current_equity, 4),
+                "balance": round(ledger.balance, 4),
+                "drawdown": round(drawdown, 4),
+            }
+            if benchmark is not None:
+                point["benchmark"] = round(benchmark, 4)
+            ledger.equity_curve.append(point)
+            curve_peak = max(curve_peak, point["equity"])
             state.balance = ledger.balance
             state.equity = ledger.equity
             state.realized_pnl = ledger.realized_pnl
@@ -458,8 +484,8 @@ class BacktestEngine:
 
         # Close whatever is still open at the last price so the curve reconciles.
         if ledger.positions and len(candles):
-            final_ts = int(timestamps[-1])
-            final_close = float(closes[-1])
+            final_ts = timestamps_l[-1]
+            final_close = closes_l[-1]
             exit_slip_end = request.slippage_bps / 10_000.0
             for position in list(ledger.positions.values()):
                 fill_close = final_close * (1.0 - exit_slip_end) if position.direction > 0 else final_close * (1.0 + exit_slip_end)

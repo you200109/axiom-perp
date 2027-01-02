@@ -42,7 +42,19 @@ class StructureTracker:
 
     def add_swing(self, swing: Swing) -> None:
         """Register a newly confirmed swing."""
-        self.swings = alternate_swings(self.swings + [swing])
+        swings = self.swings
+        if swings and swing.index < swings[-1].index:
+            # Out-of-order input keeps the reference ordering semantics.
+            self.swings = alternate_swings(swings + [swing])
+        elif swings and swings[-1].kind == swing.kind:
+            last = swings[-1]
+            better = (swing.kind == "high" and swing.price > last.price) or (
+                swing.kind == "low" and swing.price < last.price
+            )
+            if better:
+                swings[-1] = swing
+        else:
+            swings.append(swing)
         if swing.kind == "high":
             self.last_swing_high = swing
             self.recent_swing_high = swing

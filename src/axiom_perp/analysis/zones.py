@@ -13,6 +13,7 @@ class FVGTracker:
 
     gaps: list[FVG] = field(default_factory=list)
     _counter: int = 0
+    _live: list[FVG] = field(default_factory=list, repr=False)
 
     def add(
         self,
@@ -37,37 +38,47 @@ class FVGTracker:
             volume_ratio=volume_ratio,
         )
         self.gaps.append(gap)
+        self._live.append(gap)
         return gap
 
     def update(self, index: int, high: float, low: float, close: float) -> None:
         """Advance every gap's lifecycle state with the current bar."""
-        for gap in self.gaps:
-            if gap.confirmed_index >= index:
-                continue
-            if gap.side == "bullish":
-                if gap.filled_index is None and low <= gap.top:
-                    gap.filled_index = index
-                if gap.invalidated_index is None and low <= gap.bottom:
-                    gap.invalidated_index = index
-                if (
-                    gap.invalidated_index is not None
-                    and gap.inverted_index is None
-                    and close > gap.top
-                ):
-                    gap.inverted_index = index
-                    gap.label = "IFVG"
+        live = self._live
+        i = 0
+        n = len(live)
+        while i < n:
+            gap = live[i]
+            if gap.confirmed_index < index:
+                if gap.side == "bullish":
+                    if gap.filled_index is None and low <= gap.top:
+                        gap.filled_index = index
+                    if gap.invalidated_index is None and low <= gap.bottom:
+                        gap.invalidated_index = index
+                    if (
+                        gap.invalidated_index is not None
+                        and gap.inverted_index is None
+                        and close > gap.top
+                    ):
+                        gap.inverted_index = index
+                        gap.label = "IFVG"
+                else:
+                    if gap.filled_index is None and high >= gap.bottom:
+                        gap.filled_index = index
+                    if gap.invalidated_index is None and high >= gap.top:
+                        gap.invalidated_index = index
+                    if (
+                        gap.invalidated_index is not None
+                        and gap.inverted_index is None
+                        and close < gap.bottom
+                    ):
+                        gap.inverted_index = index
+                        gap.label = "IFVG"
+            if gap.inverted_index is not None:
+                live[i] = live[-1]
+                live.pop()
+                n -= 1
             else:
-                if gap.filled_index is None and high >= gap.bottom:
-                    gap.filled_index = index
-                if gap.invalidated_index is None and high >= gap.top:
-                    gap.invalidated_index = index
-                if (
-                    gap.invalidated_index is not None
-                    and gap.inverted_index is None
-                    and close < gap.bottom
-                ):
-                    gap.inverted_index = index
-                    gap.label = "IFVG"
+                i += 1
 
     def active_at(self, index: int, side: str | None = None) -> list[FVG]:
         """Gaps that are tradable at ``index`` (optionally filtered by effective side)."""
@@ -90,6 +101,7 @@ class OrderBlockTracker:
 
     blocks: list[OrderBlock] = field(default_factory=list)
     _counter: int = 0
+    _live: list[OrderBlock] = field(default_factory=list, repr=False)
 
     def add(
         self,
@@ -114,19 +126,29 @@ class OrderBlockTracker:
             status_label="confirmed",
         )
         self.blocks.append(block)
+        self._live.append(block)
         return block
 
     def update(self, index: int, high: float, low: float) -> None:
         """Mark blocks as mitigated once price trades back into them."""
-        for block in self.blocks:
-            if block.confirmed_index >= index or block.mitigated_index is not None:
-                continue
-            if block.side == "bullish" and low <= block.top:
-                block.mitigated_index = index
-                block.status_label = "mitigated"
-            elif block.side == "bearish" and high >= block.bottom:
-                block.mitigated_index = index
-                block.status_label = "mitigated"
+        live = self._live
+        i = 0
+        n = len(live)
+        while i < n:
+            block = live[i]
+            if block.confirmed_index < index:
+                if block.side == "bullish" and low <= block.top:
+                    block.mitigated_index = index
+                    block.status_label = "mitigated"
+                elif block.side == "bearish" and high >= block.bottom:
+                    block.mitigated_index = index
+                    block.status_label = "mitigated"
+            if block.mitigated_index is not None:
+                live[i] = live[-1]
+                live.pop()
+                n -= 1
+            else:
+                i += 1
 
     def active_at(self, index: int, side: str | None = None) -> list[OrderBlock]:
         """Order blocks still tradable at ``index``."""
@@ -150,6 +172,7 @@ class LiquidityTracker:
     sweeps: list[dict] = field(default_factory=list)
     _counter: int = 0
     _tolerance: float = 0.15
+    _live: list[LiquidityLevel] = field(default_factory=list, repr=False)
 
     def set_tolerance(self, tolerance: float) -> None:
         """Set the equal-level clustering tolerance (in ATR units)."""
@@ -170,52 +193,63 @@ class LiquidityTracker:
                 level.confirmed_index = max(level.confirmed_index, swing.confirmed_index)
                 return
         self._counter += 1
-        self.levels.append(
-            LiquidityLevel(
-                id=f"liq-{self._counter}",
-                price=swing.price,
-                side=side,
-                kind=kind,
-                touches=1,
-                confirmed_index=swing.confirmed_index,
-                created_index=swing.index,
-                ts=swing.ts,
-            )
+        level = LiquidityLevel(
+            id=f"liq-{self._counter}",
+            price=swing.price,
+            side=side,
+            kind=kind,
+            touches=1,
+            confirmed_index=swing.confirmed_index,
+            created_index=swing.index,
+            ts=swing.ts,
         )
+        self.levels.append(level)
+        self._live.append(level)
 
     def update(self, index: int, ts: int, high: float, low: float, close: float) -> None:
         """Detect sweeps: price wicks beyond a pool but closes back inside."""
-        for level in self.levels:
-            if level.swept_index is not None or level.confirmed_index >= index:
-                continue
-            if level.side == "buy_side":
-                if high > level.price and close < level.price:
-                    level.swept_index = index
-                    self.sweeps.append(
-                        {
-                            "level": level,
-                            "index": index,
-                            "ts": ts,
-                            "side": "bearish",
-                            "price": level.price,
-                            "kind": level.kind,
-                            "touches": level.touches,
-                        }
-                    )
+        live = self._live
+        i = 0
+        n = len(live)
+        while i < n:
+            level = live[i]
+            swept = False
+            if level.confirmed_index < index:
+                if level.side == "buy_side":
+                    if high > level.price and close < level.price:
+                        level.swept_index = index
+                        swept = True
+                        self.sweeps.append(
+                            {
+                                "level": level,
+                                "index": index,
+                                "ts": ts,
+                                "side": "bearish",
+                                "price": level.price,
+                                "kind": level.kind,
+                                "touches": level.touches,
+                            }
+                        )
+                else:
+                    if low < level.price and close > level.price:
+                        level.swept_index = index
+                        swept = True
+                        self.sweeps.append(
+                            {
+                                "level": level,
+                                "index": index,
+                                "ts": ts,
+                                "side": "bullish",
+                                "price": level.price,
+                                "kind": level.kind,
+                                "touches": level.touches,
+                            }
+                        )
+            if swept:
+                del live[i]
+                n -= 1
             else:
-                if low < level.price and close > level.price:
-                    level.swept_index = index
-                    self.sweeps.append(
-                        {
-                            "level": level,
-                            "index": index,
-                            "ts": ts,
-                            "side": "bullish",
-                            "price": level.price,
-                            "kind": level.kind,
-                            "touches": level.touches,
-                        }
-                    )
+                i += 1
 
     def active_at(self, index: int, side: str | None = None) -> list[LiquidityLevel]:
         """Unswept liquidity pools known at ``index``."""
@@ -237,6 +271,8 @@ class OTECalculator:
     ote_start: float = 0.618
     ote_end: float = 0.79
     _counter: int = 0
+    _latest_len: int = field(default=-1, init=False, repr=False)
+    _latest_by_side: dict = field(default_factory=dict, init=False, repr=False)
 
     def set_ratios(self, start: float, end: float) -> None:
         """Configure the retracement band (e.g. 0.618 - 0.79)."""
@@ -295,8 +331,19 @@ class OTECalculator:
 
     def latest(self, side: str) -> OTEZone | None:
         """Most recent zone for ``side``."""
-        for zone in reversed(self.zones):
+        zones = self.zones
+        length = len(zones)
+        if length != self._latest_len:
+            self._latest_len = length
+            self._latest_by_side.clear()
+        cache = self._latest_by_side
+        if side in cache:
+            return cache[side]
+        result: OTEZone | None = None
+        for zone in reversed(zones):
             if zone.side == side:
-                return zone
-        return None
+                result = zone
+                break
+        cache[side] = result
+        return result
 

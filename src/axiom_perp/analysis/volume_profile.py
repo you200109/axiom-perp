@@ -22,6 +22,7 @@ divergence is stamped with the bar at which its swing pivot was confirmed.
 from __future__ import annotations
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 from .models import DeltaDivergence, VolumeProfile, VolumeProfileRow
 
@@ -217,6 +218,189 @@ class VolumeProfileCalculator:
             value_area_share=float(accumulated / hist_total),
             rows=rows,
         )
+
+
+    def series(
+        self,
+        ts: np.ndarray,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        volume: np.ndarray,
+        *,
+        chunk: int = 32,
+    ) -> list[VolumeProfile | None]:
+        """All causal snapshots ``0..len(close)-1`` as a list (``with_rows=False``).
+
+        Exactly equivalent to calling :meth:`snapshot` at every index (bitwise
+        identical ``poc``/``vah``/``val``/``total_volume``): the per-bar
+        histogram is computed in dense vectorised batches over sliding windows
+        using the same ``min/max/subtract/clip/divide/multiply/sum`` order as
+        the scalar path, so the floating-point results are unchanged.  Windows
+        that contain a corrupt bar, a zero-range bar, or fewer than
+        ``min_bars`` bars fall back to the scalar implementation.
+        """
+        h = np.asarray(high, dtype="float64")
+        l = np.asarray(low, dtype="float64")
+        c = np.asarray(close, dtype="float64")
+        v = np.asarray(volume, dtype="float64")
+        ts_arr = np.asarray(ts, dtype="int64")
+        total = int(len(c))
+        L = self.lookback
+        B = self.bins
+        pct = self.value_area_pct
+        min_bars = self.min_bars
+        out: list[VolumeProfile | None] = [None] * total
+        if total == 0:
+            return out
+
+        finite = np.isfinite(h) & np.isfinite(l) & np.isfinite(c) & np.isfinite(v) & (v > 0)
+        bad_bar = (~finite) | (finite & ((h - l) <= 0))
+        pref_bad = np.concatenate(([0], np.cumsum(bad_bar.astype(np.int64))))
+        arange = np.arange(total)
+        starts = np.maximum(0, arange - L + 1)
+        bad_count = pref_bad[arange + 1] - pref_bad[starts]
+        fast_mask = (arange >= min_bars - 1) & (bad_count == 0)
+        fast_idx = np.nonzero(fast_mask)[0]
+
+        hist_all = np.zeros((total, B), dtype="float64")
+        edges_all = np.zeros((total, B + 1), dtype="float64")
+        wl_all = np.zeros(total, dtype="float64")
+        wh_all = np.zeros(total, dtype="float64")
+        tv_all = np.zeros(total, dtype="float64")
+
+        pad = L - 1
+        l_in = np.where(finite, l, np.inf)
+        h_in = np.where(finite, h, -np.inf)
+        v_in = np.where(finite, v, 0.0)
+        win_l = sliding_window_view(np.concatenate((np.full(pad, np.inf), l_in)), L)
+        win_h = sliding_window_view(np.concatenate((np.full(pad, -np.inf), h_in)), L)
+        win_v = sliding_window_view(np.concatenate((np.zeros(pad), v_in)), L)
+        hwin = sliding_window_view(
+            np.concatenate((np.zeros(pad), np.where(finite, h, 0.0))), L
+        )
+        lwin = sliding_window_view(
+            np.concatenate((np.zeros(pad), np.where(finite, l, 0.0))), L
+        )
+        vwin = sliding_window_view(np.concatenate((np.zeros(pad), v_in)), L)
+        vmask = sliding_window_view(
+            np.concatenate((np.zeros(pad, dtype=bool), finite)), L
+        )
+
+        k = np.arange(B + 1, dtype="float64")
+        chunk = max(1, int(chunk))
+        ov_all = np.empty((chunk, L, B), dtype="float64")
+        tmp_all = np.empty((chunk, L, B), dtype="float64")
+        sp_all = np.empty((chunk, L), dtype="float64")
+
+        def run_chunk(cs: int, ce: int, early: bool) -> None:
+            n = ce - cs
+            wl = win_l[cs:ce].min(axis=1)
+            wh = win_h[cs:ce].max(axis=1)
+            tv = win_v[cs:ce].sum(axis=1)
+            wl_all[cs:ce] = wl
+            wh_all[cs:ce] = wh
+            tv_all[cs:ce] = tv
+            delta = wh - wl
+            step = delta / B
+            ed = edges_all[cs:ce]
+            ed[:] = k[None, :] * step[:, None] + wl[:, None]
+            ed[:, -1] = wh
+            upper = ed[:, 1:]
+            lower = ed[:, :-1]
+            hw = hwin[cs:ce]
+            lw = lwin[cs:ce]
+            vw = vwin[cs:ce]
+            ov = ov_all[:n]
+            tp = tmp_all[:n]
+            sp = sp_all[:n]
+            np.minimum(hw[:, :, None], upper[:, None, :], out=ov)
+            np.maximum(lw[:, :, None], lower[:, None, :], out=tp)
+            np.subtract(ov, tp, out=ov)
+            np.maximum(ov, 0.0, out=ov)
+            all_fast = bool(fast_mask[cs:ce].all())
+            if early or not all_fast:
+                np.multiply(ov, vmask[cs:ce][:, :, None], out=ov)
+            np.sum(ov, axis=2, out=sp)
+            if early or not all_fast:
+                safe = np.where(sp > 0, sp, 1.0)
+                np.divide(ov, safe[:, :, None], out=ov)
+            else:
+                np.divide(ov, sp[:, :, None], out=ov)
+            np.multiply(ov, vw[:, :, None], out=ov)
+            np.sum(ov, axis=1, out=hist_all[cs:ce])
+
+        early_lo = min_bars - 1
+        early_hi = min(L - 1, total)
+        if early_lo < early_hi:
+            for cs in range(early_lo, early_hi, chunk):
+                run_chunk(cs, min(early_hi, cs + chunk), True)
+            # The padded prefix sum groups its zeros differently from np.sum on
+            # the short window; recompute it exactly for the short windows.
+            for i in range(early_lo, early_hi):
+                if fast_mask[i]:
+                    tv_all[i] = np.sum(v[: i + 1])
+        start_main = max(L - 1, min_bars - 1)
+        for cs in range(start_main, total, chunk):
+            run_chunk(cs, min(total, cs + chunk), False)
+
+        nf = int(len(fast_idx))
+        if nf:
+            hf = hist_all[fast_idx]
+            hist_total = hf.sum(axis=1)
+            poc_idx = np.argmax(hf, axis=1)
+            target = hist_total * pct
+            lo = poc_idx.copy()
+            hi = poc_idx.copy()
+            rows = np.arange(nf)
+            acc = hf[rows, poc_idx].astype("float64", copy=True)
+            for _ in range(B + 1):
+                need = acc < target
+                if not need.any():
+                    break
+                hi_next = np.minimum(hi + 1, B - 1)
+                lo_prev = np.maximum(lo - 1, 0)
+                above = np.where(hi < B - 1, hf[rows, hi_next], -1.0)
+                below = np.where(lo > 0, hf[rows, lo_prev], -1.0)
+                take = above >= below
+                take_hi = need & take
+                take_lo = need & ~take
+                hi += take_hi.astype(np.int64)
+                lo -= take_lo.astype(np.int64)
+                acc += np.where(take_hi, above, 0.0)
+                acc += np.where(take_lo, below, 0.0)
+            edf = edges_all[fast_idx]
+            pv = (edf[rows, poc_idx] + edf[rows, poc_idx + 1]) * 0.5
+            vahv = edf[rows, hi + 1]
+            valv = edf[rows, lo]
+            share = acc / hist_total
+            for r in range(nf):
+                i = int(fast_idx[r])
+                start_idx = i - L + 1
+                if start_idx < 0:
+                    start_idx = 0
+                out[i] = VolumeProfile(
+                    index=i,
+                    ts=int(ts_arr[i]),
+                    lookback=L,
+                    bins=B,
+                    start_ts=int(ts_arr[start_idx]),
+                    low=float(wl_all[i]),
+                    high=float(wh_all[i]),
+                    poc=float(pv[r]),
+                    vah=float(vahv[r]),
+                    val=float(valv[r]),
+                    total_volume=float(tv_all[i]),
+                    value_area_volume=float(acc[r]),
+                    value_area_pct=pct,
+                    value_area_share=float(share[r]),
+                    rows=[],
+                )
+
+        slow_idx = np.nonzero((arange >= min_bars - 1) & (~fast_mask))[0]
+        for i in slow_idx:
+            out[int(i)] = self.snapshot(int(i), ts_arr, h, l, c, v, with_rows=False)
+        return out
 
 
 class DeltaDivergenceTracker:
