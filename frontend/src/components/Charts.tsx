@@ -19,10 +19,12 @@ import type {
 } from 'lightweight-charts';
 import { DrawingManager } from 'lightweight-charts-drawing';
 import type { BacktestResult, DashboardData, FairValueGap, OrderBlock, Signal } from '../types';
-import { liquidityKindLabel, signalStatusLabel } from '../format';
+import { liquidityKindLabel } from '../format';
 
 const UP = '#2fc28a';
 const DOWN = '#ef5c6c';
+// 信号标记统一深红（用户指定「做多/做空用深红色标记」）；K 线本身涨跌颜色仍用 UP/DOWN 不变。
+const SIGNAL_RED = '#b91c1c';
 const ACCENT = '#f0b84b';
 const CYAN = '#54b8d8';
 const GRID = 'rgba(125, 148, 178, 0.11)';
@@ -140,21 +142,53 @@ type ChartPayload = {
   latestSignal: Signal | undefined;
 };
 
+function signalStatusText(signal: Signal): string {
+  const s = signal as Signal & { exit_reason?: string | null };
+  switch (signal.status) {
+    case 'active':
+    case 'pending':
+      return '待入场';
+    case 'triggered':
+      return '持仓中';
+    case 'tp':
+      return '止盈';
+    case 'sl':
+      return s.exit_reason === 'trailing' ? '移动止损' : '止损';
+    case 'closed_time':
+      if (s.exit_reason === 'breakeven') return '保本出场';
+      if (s.exit_reason === 'trailing') return '移动止盈';
+      return '到期平仓';
+    case 'expired':
+      return '已过期';
+    default:
+      return signal.status || '信号';
+  }
+}
+
 function signalMarker(signal: Signal, index: number): SeriesMarker<Time> | null {
   if (!Number.isFinite(signal.time)) return null;
   const long = signal.side === 'long';
-  const status = signalStatusLabel(signal.status);
-  const text = `${long ? '做多' : '做空'} · ${status.label}`;
-  const color = long ? UP : DOWN;
+  const text = `${long ? '做多' : '做空'} · ${signalStatusText(signal)}`;
   return {
     time: toTime(signal.time),
     position: long ? 'belowBar' : 'aboveBar',
-    color,
+    color: SIGNAL_RED,
     shape: long ? 'arrowUp' : 'arrowDown',
     text,
-    size: signal.status === 'active' ? 1.4 : 1,
+    size: signal.status === 'active' || signal.status === 'triggered' ? 1.4 : 1,
     id: `${signal.id || index}`,
   };
+}
+
+function selectFocusSignal(signals: Signal[]): Signal | undefined {
+  const sorted = [...signals]
+    .filter((signal) => Number.isFinite(signal.time))
+    .sort((a, b) => b.time - a.time);
+  return (
+    sorted.find((signal) => signal.status === 'active' || signal.status === 'pending')
+    ?? sorted.find((signal) => signal.status === 'triggered')
+    ?? sorted[0]
+  );
 }
 
 export interface MarketChartHandle {
@@ -201,7 +235,8 @@ export const MarketChart = memo(
     const signalMarkers = [...data.signals]
       .sort((a, b) => a.time - b.time)
       .map((signal, index) => signalMarker(signal, index))
-      .filter((item): item is SeriesMarker<Time> => item !== null);
+      .filter((item): item is SeriesMarker<Time> => item !== null)
+      .sort((a, b) => Number(a.time) - Number(b.time));
     const divergenceMarkers: SeriesMarker<Time>[] = (data.overlays.delta?.divergences ?? [])
       .filter((item) => Number.isFinite(item.pivot_time) && item.pivot_time > 0)
       .map((item, index): SeriesMarker<Time> => ({
@@ -216,9 +251,7 @@ export const MarketChart = memo(
     const markers = [...signalMarkers, ...divergenceMarkers].sort(
       (a, b) => Number(a.time) - Number(b.time),
     );
-    const latestSignal = [...data.signals]
-      .filter((signal) => Number.isFinite(signal.time))
-      .sort((a, b) => b.time - a.time)[0];
+    const latestSignal = selectFocusSignal(data.signals);
     return { bars, volumes, ema, markers, latestSignal };
   }, [data]);
 
@@ -676,11 +709,13 @@ export const MarketChart = memo(
       );
     }
 
-    const signal = payload.latestSignal
-      ?? [...data.signals].filter((item) => Number.isFinite(item.time)).sort((a, b) => b.time - a.time)[0];
+    const signal = payload.latestSignal ?? selectFocusSignal(data.signals);
     if (signal) {
-      addPriceLine(signal.entry, ACCENT, `入场 ${compactPrice(signal.entry)}`, LineStyle.Solid);
-      addPriceLine(signal.stop, DOWN, `止损 ${compactPrice(signal.stop)}`, LineStyle.Dashed);
+      const s = signal as Signal & { fill_price?: number | null; current_stop?: number };
+      const entryPx = s.fill_price || signal.entry;
+      const stopPx = s.current_stop || signal.stop;
+      addPriceLine(entryPx, ACCENT, `入场 ${compactPrice(entryPx)}`, LineStyle.Solid);
+      addPriceLine(stopPx, DOWN, `止损 ${compactPrice(stopPx)}`, LineStyle.Dashed);
       addPriceLine(signal.take_profit, UP, `止盈 ${compactPrice(signal.take_profit)}`, LineStyle.Dashed);
     }
   }, [data, payload.latestSignal]);

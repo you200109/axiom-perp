@@ -28,12 +28,10 @@ import {
   liquidityKindLabel,
   pnlTone,
   regimeLabel,
-  signalStatusLabel,
   structureKindLabel,
   structureSideLabel,
   strategyLabel,
   strategyShort,
-  trendLabel,
   valuePositionLabel,
 } from '../format';
 import type { DashboardData, DerivativesSnapshot, Signal } from '../types';
@@ -69,34 +67,179 @@ function timeframeToMsLocal(tf: string): number {
   return Number(match[1]) * (factors[match[2]] ?? 900_000);
 }
 
-function SignalCard({ signal }: { signal: Signal }) {
+type SignalExtra = Signal & {
+  exit_reason?: string | null;
+  fill_price?: number | null;
+  current_stop?: number;
+  pnl_r?: number | null;
+};
+
+type DirectionInfo = {
+  kind?: string;
+  action: string;
+  label: string;
+  side?: string;
+  confidence?: number;
+  strategy?: string;
+  reference_entry?: number;
+  reference_stop?: number;
+  reference_target?: number;
+  signal_id?: string | null;
+  bias_hint?: string;
+  bias_label?: string;
+  bias_text?: string;
+  structure_score?: number;
+  reasons?: string[];
+};
+
+function signalStatusBadge(signal: SignalExtra): {
+  label: string;
+  tone: 'positive' | 'negative' | 'warning' | 'neutral' | 'info';
+} {
+  switch (signal.status) {
+    case 'active':
+    case 'pending':
+      return { label: '待入场', tone: 'warning' };
+    case 'triggered':
+      return { label: '持仓中', tone: 'info' };
+    case 'tp':
+      return { label: '止盈', tone: 'positive' };
+    case 'sl':
+      return {
+        label: signal.exit_reason === 'trailing' ? '移动止损' : '止损',
+        tone: 'negative',
+      };
+    case 'closed_time':
+      if (signal.exit_reason === 'breakeven') return { label: '保本出场', tone: 'neutral' };
+      if (signal.exit_reason === 'trailing') return { label: '移动止盈', tone: 'positive' };
+      return { label: '到期平仓', tone: 'neutral' };
+    case 'expired':
+      return { label: '已过期', tone: 'neutral' };
+    default:
+      return { label: signal.status || '未知', tone: 'neutral' };
+  }
+}
+
+function smcStructureView(
+  stats: DashboardData['stats'] & { structure_trend?: string; ema_fast?: number; ema_slow?: number },
+): { text: string; tone: 'positive' | 'negative' | 'neutral'; hint: string } {
+  const structTrend = stats.structure_trend ?? (stats.trend === 'bullish' ? 'bullish' : stats.trend === 'bearish' ? 'bearish' : 'neutral');
+  const ef = Number(stats.ema_fast ?? 0);
+  const es = Number(stats.ema_slow ?? 0);
+  const emaBull = ef > 0 && es > 0 && ef > es;
+  const emaBear = ef > 0 && es > 0 && ef < es;
+  const maText = emaBull ? '均线偏多' : emaBear ? '均线偏空' : '均线缠绕';
+  if (structTrend === 'bullish') {
+    return {
+      text: emaBear ? '结构偏多 · 均线分歧' : '结构看涨',
+      tone: emaBear ? 'neutral' : 'positive',
+      hint: emaBear ? `SMC 结构看涨但${maText}（短线背离）` : `SMC 高低点上移 · ${maText}`,
+    };
+  }
+  if (structTrend === 'bearish') {
+    return {
+      text: emaBull ? '结构偏空 · 均线反弹' : '结构看跌',
+      tone: emaBull ? 'neutral' : 'negative',
+      hint: emaBull ? `SMC 结构看跌但${maText}（短线反弹背离）` : `SMC 高低点下移 · ${maText}`,
+    };
+  }
+  return {
+    text: emaBull ? '结构中性 · 均线偏多' : emaBear ? '结构中性 · 均线偏空' : '区间震荡',
+    tone: 'neutral',
+    hint: `SMC 结构未确认方向 · ${maText}`,
+  };
+}
+
+function DirectionCard({ direction }: { direction: DirectionInfo }) {
+  const isOrder = direction.action === 'long' || direction.action === 'short';
+  const bias = direction.bias_hint ?? 'neutral';
+  return (
+    <Card className="direction-card">
+      <PanelHeader
+        eyebrow="方向研判"
+        title={isOrder ? '策略信号指令' : '当前无新开仓信号'}
+        subtitle={isOrder ? '由策略真实触发，可在下方信号卡核对' : '结构倾向仅供背景参考，不是买卖指令'}
+      />
+      <div className="direction-hero">
+        {isOrder ? (
+          <Badge tone="neutral" className="badge-side-red badge-side-red-lg">
+            {direction.action === 'long' ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}
+            {direction.label}
+          </Badge>
+        ) : (
+          <span className="direction-watch-label">{direction.label}</span>
+        )}
+        {isOrder && (
+          <span className="direction-conf">信号置信度 {Number(direction.confidence ?? 0).toFixed(0)}/100</span>
+        )}
+      </div>
+      {isOrder && direction.reference_entry ? (
+        <div className="direction-levels">
+          <span>参考入场 {formatPrice(direction.reference_entry)}</span>
+          <span className="tone-negative">止损 {formatPrice(direction.reference_stop ?? 0)}</span>
+          <span className="tone-positive">止盈 {formatPrice(direction.reference_target ?? 0)}</span>
+        </div>
+      ) : null}
+      <div className="direction-bias-box">
+        <div className="direction-bias-head">
+          <span>结构倾向（参考）</span>
+          <strong className={bias === 'long' ? 'bias-long-text' : bias === 'short' ? 'bias-short-text' : ''}>
+            {direction.bias_label ?? '震荡均衡'}
+          </strong>
+          {typeof direction.structure_score === 'number' && (
+            <em>一致度 {direction.structure_score.toFixed(0)}/100</em>
+          )}
+        </div>
+        {direction.bias_text && <p className="direction-bias-text">{direction.bias_text}</p>}
+      </div>
+      {(direction.reasons ?? []).length > 0 && (
+        <ul className="direction-reasons">
+          {(direction.reasons ?? []).slice(0, 4).map((r, i) => (
+            <li key={`${r}-${i}`}>{r}</li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function SignalCard({ signal: rawSignal }: { signal: Signal }) {
+  const signal = rawSignal as SignalExtra;
   const long = signal.side === 'long';
-  const status = signalStatusLabel(signal.status);
+  const status = signalStatusBadge(signal);
+  const rVal = signal.pnl_r;
+  const rTone = rVal == null ? 'neutral' : pnlTone(rVal);
   return (
     <article className={`signal-card ${long ? 'signal-long' : 'signal-short'}`}>
       <div className="signal-head">
         <ConfidenceRing value={signal.confidence} />
         <div className="signal-title">
           <div className="signal-tags">
-            <Badge tone={long ? 'positive' : 'negative'}>
+            <Badge tone="neutral" className="badge-side-red">
               {long ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
               {long ? '做多' : '做空'}
             </Badge>
             <Badge tone="accent">{strategyShort(signal.strategy)}</Badge>
             <Badge tone={status.tone}>{status.label}</Badge>
+            {rVal != null && (
+              <span className={`signal-r tone-${rTone}`}>{rVal >= 0 ? '+' : ''}{rVal.toFixed(2)}R</span>
+            )}
           </div>
           <strong>{strategyLabel(signal.strategy)}</strong>
-          <span>{formatTime(signal.time)} · R:R {signal.rr.toFixed(2)}</span>
+          <span>{formatTime(signal.time)} · 计划 R:R {signal.rr.toFixed(2)}</span>
         </div>
       </div>
       <div className="signal-levels">
         <div>
-          <span>入场</span>
-          <b>{formatPrice(signal.entry)}</b>
+          <span>{signal.fill_price ? '成交价(信号价)' : '参考入场'}</span>
+          <b>
+            {signal.fill_price ? formatPrice(signal.fill_price) : formatPrice(signal.entry)}
+            {signal.fill_price ? ` (${formatPrice(signal.entry)})` : ''}
+          </b>
         </div>
         <div>
-          <span>止损</span>
-          <b className="tone-negative">{formatPrice(signal.stop)}</b>
+          <span>{signal.current_stop && signal.status === 'triggered' ? '当前止损' : '初始止损'}</span>
+          <b className="tone-negative">{formatPrice(signal.current_stop || signal.stop)}</b>
         </div>
         <div>
           <span>止盈</span>
@@ -282,10 +425,13 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
 
   const orderedSignals = useMemo(() => {
     if (!data) return [];
-    return [...data.signals].sort((a, b) => {
-      const activeDelta = Number(b.status === 'active') - Number(a.status === 'active');
-      return activeDelta || b.time - a.time;
-    });
+    const rank = (s: Signal) => {
+      if (s.status === 'active' || s.status === 'pending') return 0;
+      if (s.status === 'triggered') return 1;
+      if (s.status === 'expired') return 3;
+      return 2;
+    };
+    return [...data.signals].sort((a, b) => rank(a) - rank(b) || b.time - a.time);
   }, [data]);
 
   if (error && !data) {
@@ -356,7 +502,9 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
       ? ((stats.price - stats.low_24h) / (stats.high_24h - stats.low_24h)) * 100
       : 50;
   const biasTone = stats.bias_score >= 60 ? 'positive' : stats.bias_score <= 40 ? 'negative' : 'neutral';
-  const trendTone = stats.trend === 'bullish' ? 'positive' : stats.trend === 'bearish' ? 'negative' : 'neutral';
+  const smcView = smcStructureView(stats);
+  const trendTone = smcView.tone;
+  const directionInfo = (data as DashboardData & { direction?: DirectionInfo }).direction;
   const changeTone = pnlTone(stats.change_pct);
   const priceSide = stats.price >= stats.equilibrium ? '溢价区' : '折价区';
   const liquidityBias = liquidityBiasLabel(stats.liquidity_bias);
@@ -367,7 +515,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
     : '当前未取得形成中 K 线';
 
   const fallbackNotes = [
-    `${symbol} 在 ${timeframe} 周期呈现${trendLabel(stats.trend)}，当前结构强度评分 ${Math.round(stats.bias_score)}/100。`,
+    `${symbol} 在 ${timeframe} 周期 ${smcView.hint}，当前综合偏向评分 ${Math.round(stats.bias_score)}/100。`,
     `现价位于均衡位 ${formatPrice(stats.equilibrium)} 的${priceSide}，24 小时区间位置约 ${rangePosition.toFixed(0)}%。`,
     `流动性偏向为“${liquidityBias}”，当前识别到 ${unswept流动性.length} 个未扫流动性池。`,
   ];
@@ -389,9 +537,9 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
           <Badge tone={data.source === 'synthetic' ? 'warning' : 'info'} dot>
             {data.source === 'synthetic' ? '合成数据' : `数据源 ${dataSourceLabel(data.source)}`}
           </Badge>
-          <Badge tone={stats.trend === 'bullish' ? 'positive' : stats.trend === 'bearish' ? 'negative' : 'neutral'}>
+          <Badge tone={trendTone}>
             <Radio size={12} />
-            {stats.timeframe ?? timeframe} 结构
+            {stats.timeframe ?? timeframe} {smcView.text}
           </Badge>
         </div>
       </div>
@@ -430,8 +578,8 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
         />
         <MetricCard
           label="市场结构"
-          value={trendLabel(stats.trend)}
-          hint={`${regimeLabel(stats.regime)} · ${lastStructure ? structureKindLabel(lastStructure.kind) : '等待结构突破'}`}
+          value={smcView.text}
+          hint={smcView.hint}
           tone={trendTone}
           icon={<TrendingUp size={16} />}
         />
@@ -532,7 +680,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
               <div className="matrix-icon demand"><TrendingUp size={17} /></div>
               <div>
                 <span className="matrix-label">结构状态</span>
-                <strong>{trendLabel(stats.trend)}</strong>
+                <strong>{smcView.text}</strong>
                 <p>
                   {lastStructure
                     ? `最近${structureKindLabel(lastStructure.kind)}位于 ${formatPrice(lastStructure.price)}`
@@ -650,6 +798,8 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
         </div>
 
         <aside className="dashboard-rail">
+          {directionInfo && <DirectionCard direction={directionInfo} />}
+
           <Card className="insight-card">
             <div className="insight-head">
               <div className="insight-icon"><BrainCircuit size={19} /></div>
@@ -686,7 +836,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
             <div className="insight-context">
               <div>
                 <span>趋势 / 阶段</span>
-                <strong>{trendLabel(stats.trend)} · {regimeLabel(stats.regime)}</strong>
+                <strong>{smcView.text} · {regimeLabel(stats.regime)}</strong>
               </div>
               <div>
                 <span>交易区间</span>
@@ -716,9 +866,9 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
 
           <Card className="signals-card">
             <PanelHeader
-              eyebrow="交易机会队列"
+              eyebrow="策略信号记录"
               title="策略信号"
-              subtitle="反转失衡 · 结构订单块 · 回踩延续 · 黄金回撤共振 · 量价分布"
+              subtitle="做多/做空为策略触发方向；状态与 R 值按回测同口径（含保本与移动止损）推演"
               actions={<Badge tone={orderedSignals.length ? 'accent' : 'neutral'}>{orderedSignals.length}</Badge>}
             />
             {orderedSignals.length === 0 ? (
@@ -735,7 +885,7 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
               </div>
             )}
             {orderedSignals.length > 4 && (
-              <div className="signals-more">另有 {orderedSignals.length - 4} 条历史信号已归档</div>
+              <div className="signals-more">另有 {orderedSignals.length - 4} 条已平仓历史信号（图上标注止盈/止损结果）</div>
             )}
           </Card>
 

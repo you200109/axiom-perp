@@ -596,6 +596,96 @@ code,
   background: var(--green-soft);
 }
 
+/* 用户指定：「做多」「做空」文字/标签统一深红色标记（不影响 K 线涨跌颜色） */
+.badge-side-red,
+.badge.badge-side-red {
+  color: #d32f2f;
+  font-weight: 600;
+  border-color: rgba(200, 30, 30, 0.55);
+  background-color: rgba(153, 27, 27, 0.2);
+}
+
+.badge.badge-side-red-lg {
+  font-size: 16px;
+  padding: 4px 12px;
+}
+
+.direction-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.direction-watch-label {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text, #e5edf7);
+}
+
+.direction-conf {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.direction-levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.direction-bias-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  margin-bottom: 10px;
+}
+
+.direction-bias-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.direction-bias-head strong {
+  color: var(--text, #e5edf7);
+}
+
+.direction-bias-head strong.bias-long-text,
+.direction-bias-head strong.bias-short-text {
+  color: #d32f2f;
+}
+
+.direction-bias-head em {
+  margin-left: auto;
+  font-style: normal;
+}
+
+.direction-bias-text {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.direction-reasons {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  display: grid;
+  gap: 4px;
+}
+
+.signal-r {
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .badge-negative {
   color: var(--red);
   border-color: rgba(255, 92, 92, 0.3);
