@@ -447,7 +447,10 @@ class BacktestEngine:
             for signal in signals_by_index.get(index, []):
                 if signal.confidence < request.min_confidence:
                     continue
-                if signal.rr < request.min_rr:
+                # Same tolerance as the signal engines' own gate (engine.RR_EPS):
+                # float round-off on a take-profit placed at exactly min_rr stop
+                # distances must not drop the signal.
+                if signal.rr + 1e-9 < request.min_rr:
                     continue
                 if signal.strategy not in request.enabled_strategies:
                     continue

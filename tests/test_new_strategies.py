@@ -184,12 +184,26 @@ def test_make_signal_geometry_and_gates():
         index=10, ts=123, side="long", strategy="sweep_rev", entry=100.0, stop=98.0,
         cfg=cfg, reasons=[], factors=["liquidity_sweep"],
     ) is None
-    # rr below min_rr -> rejected
-    low_rr = NewStrategyConfig(min_rr=3.0, target_rr=2.5, min_confidence=0.0)
-    assert _make_signal(
+    # min_rr is a floor: with min_rr=3 above target_rr=2.5 the take-profit is
+    # placed at max(target_rr, min_rr)=3R and the signal is produced (it used
+    # to be rejected on every bar because rr was identically target_rr).
+    floor = NewStrategyConfig(min_rr=3.0, target_rr=2.5, min_confidence=0.0)
+    floored = _make_signal(
         index=10, ts=123, side="long", strategy="sweep_rev", entry=100.0, stop=98.0,
-        cfg=low_rr, reasons=[], factors=factors,
-    ) is None
+        cfg=floor, reasons=[], factors=factors,
+    )
+    assert floored is not None
+    assert floored.take_profit == pytest.approx(106.0)
+    assert floored.rr == pytest.approx(3.0)
+    # A min_rr below target_rr leaves the take-profit at target_rr (2.5R).
+    relaxed = NewStrategyConfig(min_rr=2.0, target_rr=2.5, min_confidence=0.0)
+    relaxed_signal = _make_signal(
+        index=10, ts=123, side="long", strategy="sweep_rev", entry=100.0, stop=98.0,
+        cfg=relaxed, reasons=[], factors=factors,
+    )
+    assert relaxed_signal is not None
+    assert relaxed_signal.take_profit == pytest.approx(105.0)
+    assert relaxed_signal.rr == pytest.approx(2.5)
     # degenerate risk -> rejected
     assert _make_signal(
         index=10, ts=123, side="long", strategy="sweep_rev", entry=100.0, stop=100.0,

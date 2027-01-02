@@ -214,3 +214,118 @@ def test_paper_desk_charges_funding_on_utc_8h_boundary(desk):
     desk._process(_bar_frame(open_ts, 4), _no_signals(), "15m")
     assert desk._ledger.funding_paid > 0.0
     assert desk.snapshot()["positions"][0]["entry_time"] == open_ts
+
+
+# --------------------------------------------------------------------------
+# Why-does-it-not-trade diagnostics + market switching
+# --------------------------------------------------------------------------
+def test_snapshot_exposes_tick_freshness_bar_diag_and_gate(desk):
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    first_updated = desk.snapshot()["updated_at"]
+    desk._process(_bar_frame(DAY1, 3), _no_signals(), "15m")
+    snap = desk.snapshot()
+    assert snap["last_bar_time"] == "2026-01-01T00:30:00Z"
+    assert snap["last_bar_ts"] == DAY1 + 2 * MS_15M
+    assert snap["last_tick_at"].endswith("Z")
+    assert snap["updated_at"] >= first_updated
+    assert snap["last_bar"]["signals"] == 0
+    assert snap["last_bar"]["passed"] == 0
+    assert snap["last_bar"]["best"] is None
+    assert snap["gate"]["min_rr"] == desk.settings.strategy.min_rr
+    assert snap["gate"]["target_rr"] == desk.settings.strategy.target_rr
+    assert snap["gate"]["enabled_strategies"] == desk.settings.strategy.enabled_strategies
+    assert snap["pending_signals"] == []
+    # One closed bar was processed without any signal -> the idle desk says so.
+    assert len(snap["recent_bars"]) == 1
+    assert any("没有产出任何信号" in w for w in snap["warnings"])
+
+
+def test_bar_diag_reports_signals_dropped_by_desk_gate(desk):
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    # The new closed bar is index 1 of the 2-bar window.
+    low_conf = _Signal(index=1)
+    low_conf.confidence = 10.0
+    low_rr = _Signal(index=1)
+    low_rr.rr = 0.5
+    foreign = _Signal(index=1)
+    foreign.strategy = "vp"  # not in default enabled_strategies
+    desk._process(
+        _bar_frame(DAY1 + MS_15M, 2),
+        SimpleNamespace(signals=[low_conf, low_rr, foreign]),
+        "15m",
+    )
+    bar = desk.snapshot()["last_bar"]
+    assert bar["signals"] == 3
+    assert bar["passed"] == 0
+    assert bar["dropped_confidence"] == 1
+    assert bar["dropped_rr"] == 1
+    assert bar["dropped_strategy"] == 1
+    assert desk._pending == []
+
+
+def test_min_rr_above_target_rr_is_reported_as_take_profit_floor(desk):
+    # min_rr is a floor: the engines place the take-profit at
+    # max(target_rr, min_rr), so a min_rr above target_rr is honoured (rr == 3R)
+    # and the desk still surfaces that the effective target is not target_rr.
+    assert desk.snapshot()["warnings"] == []
+    desk.settings.strategy.min_rr = 3.0
+    desk.settings.strategy.target_rr = 2.5
+    warnings = desk.snapshot()["warnings"]
+    assert len(warnings) == 1
+    assert "min_rr=3" in warnings[0] and "target_rr=2.5" in warnings[0]
+    assert "正常产生" in warnings[0]
+    # A signal carrying the engine's rr == max(target_rr, min_rr) is queued.
+    signal = _Signal(index=1)
+    signal.rr = 3.0
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    desk._process(_bar_frame(DAY1 + MS_15M, 2), SimpleNamespace(signals=[signal]), "15m")
+    assert len(desk._pending) == 1
+    assert desk.snapshot()["last_bar"]["passed"] == 1
+    # One that is below the floor is still dropped by the desk gate.
+    desk._process(_bar_frame(DAY1 + 2 * MS_15M, 2), _no_signals(), "15m")
+    low = _Signal(index=1)
+    low.rr = 2.5
+    desk._process(_bar_frame(DAY1 + 3 * MS_15M, 2), SimpleNamespace(signals=[low]), "15m")
+    assert desk.snapshot()["last_bar"]["dropped_rr"] == 1
+
+
+def test_empty_enabled_strategies_is_reported(desk):
+    desk.settings.strategy.enabled_strategies = []
+    assert any("enabled_strategies" in w for w in desk.snapshot()["warnings"])
+
+
+def test_set_market_switches_timeframe_and_readopts_history(desk):
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    assert desk.snapshot()["timeframe"] == desk.settings.paper.timeframe
+    assert desk.set_market("ETH/USDT:USDT", "4h") == "4h"
+    snap = desk.snapshot()
+    assert snap["symbol"] == "ETH/USDT:USDT"
+    assert snap["timeframe"] == "4h"
+    assert desk.settings.paper.timeframe == "4h"
+    assert desk._last_ts is None  # next tick adopts 4h history without trading it
+    assert desk.snapshot()["last_bar"] is None
+    # Re-applying the same market is a no-op.
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "4h")
+    assert desk._last_ts is not None
+    assert desk.set_market("ETH/USDT:USDT", "4h") == "4h"
+    assert desk._last_ts is not None
+
+
+def test_set_market_keeps_timeframe_while_positions_or_pending_exist(desk):
+    desk._process(_bar_frame(DAY1, 2), _no_signals(), "15m")
+    signal = _Signal(index=1)
+    desk._process(_bar_frame(DAY1 + MS_15M, 2), SimpleNamespace(signals=[signal]), "15m")
+    assert len(desk._pending) == 1
+    # A pending order was built on 15m: refuse the timeframe switch, keep the market.
+    assert desk.set_market("BTC/USDT:USDT", "1h") == "15m"
+    snap = desk.snapshot()
+    assert snap["timeframe"] == "15m"
+    assert len(desk._pending) == 1
+    # Fill the pending order, then flatten -> the switch is allowed again.
+    desk._process(_bar_frame(DAY1 + 2 * MS_15M, 2), _no_signals(), "15m")
+    assert len(desk.snapshot()["positions"]) == 1
+    assert desk.set_market("BTC/USDT:USDT", "1h") == "15m"
+    for position_id in [p["id"] for p in desk.snapshot()["positions"]]:
+        desk._ledger.close_position(position_id, 100.0, DAY1 + 3 * MS_15M, "test", bars_held=1)
+    assert desk.set_market("BTC/USDT:USDT", "1h") == "1h"
+    assert desk.snapshot()["timeframe"] == "1h"

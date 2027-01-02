@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 
 from ..utils import safe_div
-from .engine import Analysis
+from .engine import RR_EPS, Analysis
 from .indicators import ema, pivot_candidates, wilder_atr
 from .models import Signal, Swing, StructureEvent, VolumeProfile
 from .structure import StructureTracker
@@ -202,12 +202,18 @@ def _make_signal(
     if risk <= 0 or not np.isfinite(risk) or not np.isfinite(entry) or not np.isfinite(stop):
         return None
     direction = 1.0 if side == "long" else -1.0
-    target = entry + direction * risk * cfg.target_rr
+    # Same rule as engine.SMCEngine._build_signal: min_rr is a floor on the
+    # reward/risk ratio, so the take-profit is placed at max(target_rr, min_rr)
+    # stop distances instead of target_rr alone (which made rr == target_rr and
+    # a larger min_rr reject every candidate).
+    effective_target_rr = max(float(cfg.target_rr), float(cfg.min_rr))
+    target = entry + direction * risk * effective_target_rr
     base = SUITE_BASE_CONFIDENCE.get(strategy, 20.0)
     confidence = base + sum(SUITE_CONFIDENCE_WEIGHTS.get(key, 0.0) for key in factors)
     confidence = float(min(99.0, max(0.0, confidence)))
+    # The ratio is measured from the prices actually set, not assumed.
     rr = safe_div(abs(target - entry), risk, 0.0)
-    if rr < cfg.min_rr or confidence < cfg.min_confidence:
+    if rr + RR_EPS < float(cfg.min_rr) or confidence < cfg.min_confidence:
         return None
     return Signal(
         id=f"sig-{index}-{strategy}",
