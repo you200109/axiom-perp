@@ -125,11 +125,28 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
     let inFlight = false;
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
+    const clearTimer = () => {
+      if (timer != null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const schedule = () => {
+      if (cancelled) return;
+      clearTimer();
+      // Self-scheduling 3 s cadence: the next poll starts 3 s after the previous
+      // response settled, so a slow dashboard response (OKX candles + engine)
+      // can never swallow ticks the way a fixed setInterval + inFlight guard did.
+      timer = window.setTimeout(() => load(false), 3_000);
+    };
     const load = (showLoading: boolean) => {
-      if (inFlight || document.visibilityState === 'hidden') {
-        setRefreshPaused(document.visibilityState === 'hidden');
+      if (cancelled || inFlight) return;
+      if (document.visibilityState === 'hidden') {
+        setRefreshPaused(true);
+        clearTimer();
         return;
       }
+      clearTimer();
       inFlight = true;
       if (showLoading) setLoading(true);
       api
@@ -147,21 +164,23 @@ export function Dashboard({ symbol, timeframe, refreshToken, onSourceChange }: D
         })
         .finally(() => {
           inFlight = false;
-          if (!cancelled && mountedRef.current && requestId === requestRef.current) setLoading(false);
+          if (cancelled || !mountedRef.current || requestId !== requestRef.current) return;
+          setLoading(false);
+          schedule();
         });
     };
 
     load(true);
-    timer = window.setInterval(() => load(false), 5_000);
     const onVisibility = () => {
       const hidden = document.visibilityState === 'hidden';
       setRefreshPaused(hidden);
       if (!hidden) load(false);
+      else clearTimer();
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
-      if (timer != null) window.clearInterval(timer);
+      clearTimer();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [symbol, timeframe, refreshToken, reload, onSourceChange]);
