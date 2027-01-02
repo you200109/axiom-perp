@@ -306,6 +306,9 @@ class PaperDesk:
         self._updated_at = utc_now_ms()
         self._symbol_override: str | None = None
         self._timeframe_override: str | None = None
+        # "explicit" once the user picks a market via set_market(); legacy state
+        # files without a marker only keep an override that matches paper.*.
+        self._market_source: str | None = None
         self._current_symbol: str = self.settings.paper.symbol or self.settings.trading.default_symbol
         # Per-tick diagnostics: what the engine produced on the last processed
         # bar and what the desk gate did with it (shown by /api/paper so an
@@ -333,6 +336,10 @@ class PaperDesk:
             self._state_path = default_state_path()
         if self._state_path is not None and self._state_path.exists():
             self._restore_state()
+        self._last_settings_market = (
+            str(self.settings.paper.symbol or ""),
+            str(self.settings.paper.timeframe or ""),
+        )
 
     def set_market(self, symbol: str, timeframe: str) -> str | None:
         """Switch the market watched by the paper desk (re-adopts history on next tick).
@@ -361,6 +368,7 @@ class PaperDesk:
                 return old_timeframe
             self._symbol_override = symbol
             self._timeframe_override = timeframe
+            self._market_source = "explicit"
             self.settings.paper.symbol = symbol
             self.settings.paper.timeframe = timeframe
             self._current_symbol = symbol
@@ -495,6 +503,7 @@ class PaperDesk:
                         # retries once the desk is flat.
                         self._symbol_override = cur_symbol
                         self._timeframe_override = cur_timeframe
+                        self._market_source = "explicit"
                         self._current_symbol = cur_symbol
                         self._market_follow_blocked = True
                         self._market_warning = (
@@ -979,7 +988,11 @@ class PaperDesk:
             "current_day": self._current_day,
             "symbol_override": self._symbol_override,
             "timeframe_override": self._timeframe_override,
+            "market_source": self._market_source,
             "current_symbol": self._current_symbol,
+            "current_timeframe": (
+                self._timeframe_override or self.settings.paper.timeframe or self.settings.trading.timeframe
+            ),
             "last_bar_diag": self._last_bar_diag,
             "recent_bars": list(self._recent_bars[-DIAG_WINDOW_BARS:]),
         }
@@ -1070,26 +1083,65 @@ class PaperDesk:
                     kill_reason=str(account.get("kill_reason", "") or ""),
                     halt_kind=str(account.get("halt_kind", "") or ""),
                 )
-                self._pending = pending
-                self._last_ts = last_ts
-                self._current_day = current_day
-                if raw.get("symbol_override"):
-                    self._symbol_override = str(raw["symbol_override"])
-                if raw.get("timeframe_override"):
-                    self._timeframe_override = str(raw["timeframe_override"])
-                self._current_symbol = str(
-                    raw.get("current_symbol")
-                    or self._symbol_override
-                    or self._current_symbol
+                # Market overrides chosen by the user survive restarts (routes
+                # also persist them into settings.paper).  Legacy state files
+                # without ``market_source`` only keep an override that agrees
+                # with ``settings.paper`` -- unless positions are open, which
+                # must keep the market they were opened on.
+                saved_symbol = str(raw.get("symbol_override") or "") or None
+                saved_tf = str(raw.get("timeframe_override") or "") or None
+                restore_override = bool(saved_symbol or saved_tf)
+                if restore_override and not positions and raw.get("market_source") != "explicit":
+                    if (saved_symbol and saved_symbol != (self.settings.paper.symbol or "")) or (
+                        saved_tf and saved_tf != (self.settings.paper.timeframe or "")
+                    ):
+                        restore_override = False
+
+                # Compare against the market the saved desk was ACTUALLY running
+                # on (current_symbol in the file is updated on every tick), not
+                # against the new settings.paper.
+                prev_pair = (
+                    str(raw.get("current_symbol") or "") or saved_symbol or (self.settings.paper.symbol or ""),
+                    saved_tf or str(raw.get("current_timeframe") or "") or (self.settings.paper.timeframe or ""),
                 )
-                last_bar_diag = raw.get("last_bar_diag")
-                self._last_bar_diag = dict(last_bar_diag) if isinstance(last_bar_diag, dict) else None
-                self._recent_bars = [
-                    dict(bar)
-                    for bar in (raw.get("recent_bars") or [])
-                    if isinstance(bar, dict)
-                ][-DIAG_WINDOW_BARS:]
-                self._analysis_cache = None
+                self._symbol_override = saved_symbol if restore_override else None
+                self._timeframe_override = saved_tf if restore_override else None
+                self._market_source = "explicit" if (restore_override or raw.get("market_source") == "explicit") else None
+
+                eff_symbol = (
+                    self._symbol_override
+                    or self.settings.paper.symbol
+                    or self.settings.trading.default_symbol
+                )
+                eff_tf = (
+                    self._timeframe_override
+                    or self.settings.paper.timeframe
+                    or self.settings.trading.timeframe
+                )
+                new_pair = (eff_symbol, eff_tf)
+                switched_clean = new_pair != prev_pair and not positions
+                self._current_symbol = eff_symbol
+                if switched_clean:
+                    # Never resume a cursor / queued signals from another
+                    # symbol or timeframe: re-adopt the new market's history.
+                    self._last_ts = None
+                    self._current_day = None
+                    pending = []
+                    self._last_bar_diag = None
+                    self._recent_bars = []
+                    self._analysis_cache = None
+                else:
+                    last_bar_diag = raw.get("last_bar_diag")
+                    self._last_bar_diag = dict(last_bar_diag) if isinstance(last_bar_diag, dict) else None
+                    self._recent_bars = [
+                        dict(bar)
+                        for bar in (raw.get("recent_bars") or [])
+                        if isinstance(bar, dict)
+                    ][-DIAG_WINDOW_BARS:]
+                    self._analysis_cache = None
+                self._pending = pending
+                self._last_ts = last_ts if not switched_clean else None
+                self._current_day = current_day if not switched_clean else None
                 self._sync_state()
             LOGGER.info(
                 "paper desk restored state from %s (positions=%d, trades=%d, last_ts=%s)",

@@ -31,6 +31,7 @@ import {
   strategyShort,
 } from '../format';
 import type { AppSettings, PaperState } from '../types';
+import { SYMBOLS } from '../types';
 import {
   Badge,
   Button,
@@ -46,10 +47,11 @@ import {
 interface PaperProps {
   settings: AppSettings | null;
   refreshToken: number;
-  /** Chart selection: the paper desk follows it (one market at a time). */
-  symbol?: string;
-  timeframe?: string;
+  /** Optional callback to also sync the topbar chart symbol/timeframe. */
+  onMarketChange?: (symbol: string, timeframe: string) => void;
 }
+
+const PAPER_TIMEFRAMES = ['15m', '30m', '1h', '4h'];
 
 type ActivityTab = 'orders' | 'trades';
 
@@ -70,14 +72,19 @@ function stringField(record: Record<string, unknown>, ...keys: string[]): string
   return '—';
 }
 
-export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps) {
+export function Paper({ settings, refreshToken, onMarketChange }: PaperProps) {
   const [state, setState] = useState<PaperState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [activityTab, setActivityTab] = useState<ActivityTab>('orders');
   const [reload, setReload] = useState(0);
+  const [draftSymbol, setDraftSymbol] = useState('');
+  const [draftTimeframe, setDraftTimeframe] = useState('');
+  const [syncChart, setSyncChart] = useState(true);
+  const [applyNotice, setApplyNotice] = useState<string | null>(null);
   const requestRef = useRef(0);
   const mountedRef = useRef(true);
+  const appliedMarketRef = useRef<{ symbol: string; timeframe: string } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -86,11 +93,24 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
     };
   }, []);
 
+  // Follow the desk's actual market only when it really changes (never clobber
+  // an in-progress user selection on routine 10s polling).
+  useEffect(() => {
+    if (!state?.symbol || !state?.timeframe) return;
+    const nextMarket = { symbol: state.symbol, timeframe: state.timeframe };
+    const prev = appliedMarketRef.current;
+    if (!prev || prev.symbol !== nextMarket.symbol || prev.timeframe !== nextMarket.timeframe) {
+      appliedMarketRef.current = nextMarket;
+      setDraftSymbol(nextMarket.symbol);
+      setDraftTimeframe(nextMarket.timeframe);
+    }
+  }, [state?.symbol, state?.timeframe]);
+
   useEffect(() => {
     let cancelled = false;
     const load = () => {
       api
-        .paper(symbol && timeframe ? { symbol, timeframe } : undefined)
+        .paper()
         .then((next) => {
           if (cancelled) return;
           setState(next);
@@ -106,7 +126,7 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [refreshToken, reload, symbol, timeframe]);
+  }, [refreshToken, reload]);
 
   const perform = (action: 'start' | 'stop' | 'reset') => {
     if (action === 'reset' && !window.confirm('确认重置模拟账户？当前持仓、订单和成交记录将被清空。')) {
@@ -116,8 +136,8 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
     setError(null);
     const requestId = requestRef.current + 1;
     requestRef.current = requestId;
-    const market = symbol && timeframe ? { symbol, timeframe } : undefined;
-    const request = action === 'start' ? api.paperStart(market) : action === 'stop' ? api.paperStop() : api.paperReset();
+    // Start runs the market the user chose for paper (never hijack from the topbar chart).
+    const request = action === 'start' ? api.paperStart() : action === 'stop' ? api.paperStop() : api.paperReset();
     request
       .then((next) => {
         if (mountedRef.current && requestId === requestRef.current) setState(next);
@@ -127,6 +147,47 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
       })
       .finally(() => {
         if (mountedRef.current && requestId === requestRef.current) setBusy(null);
+      });
+  };
+
+  const applyMarket = () => {
+    const nextSymbol = draftSymbol.trim();
+    const nextTimeframe = draftTimeframe.trim();
+    if (!nextSymbol || !nextTimeframe) {
+      setError('请先选择模拟盘的交易品种和周期。');
+      return;
+    }
+    const positionCount = state?.positions?.length ?? 0;
+    const pendingCount = state?.pending_signals?.length ?? 0;
+    if (
+      state?.timeframe &&
+      nextTimeframe !== state.timeframe &&
+      (positionCount > 0 || pendingCount > 0)
+    ) {
+      const ok = window.confirm(
+        `当前有 ${positionCount} 个持仓、${pendingCount} 个待成交信号，切换周期将被保留锁定（保持 ${state.timeframe}），确认仅应用不切换周期？`,
+      );
+      if (!ok) return;
+    }
+    setBusy('market');
+    setError(null);
+    setApplyNotice(null);
+    api
+      .paperSetMarket({ symbol: nextSymbol, timeframe: nextTimeframe })
+      .then((next) => {
+        if (!mountedRef.current) return;
+        setState(next);
+        setApplyNotice(`模拟盘当前生效：${next.symbol ?? nextSymbol} · ${next.timeframe ?? nextTimeframe}（已保存，重启后保持）`);
+        if (syncChart && next.symbol && next.timeframe) {
+          onMarketChange?.(next.symbol, next.timeframe);
+        }
+        setReload((value) => value + 1);
+      })
+      .catch((reason: unknown) => {
+        if (mountedRef.current) setError(errorMessage(reason));
+      })
+      .finally(() => {
+        if (mountedRef.current) setBusy(null);
       });
   };
 
@@ -171,6 +232,16 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
   const trades = state.trades ?? [];
   const positions = state.positions ?? [];
   const totalPnl = state.equity - (settings?.execution.starting_equity ?? state.balance);
+  const symbolOptions = Array.from(
+    new Set([
+      ...(settings?.trading.symbols?.length ? settings.trading.symbols : SYMBOLS),
+      ...(state.symbol ? [state.symbol] : []),
+    ]),
+  );
+  const timeframeOptions = PAPER_TIMEFRAMES.includes(draftTimeframe) || !draftTimeframe
+    ? PAPER_TIMEFRAMES
+    : [...PAPER_TIMEFRAMES, draftTimeframe];
+  const hasPositionsOrPending = positions.length > 0 || (state.pending_signals?.length ?? 0) > 0;
 
   return (
     <div className="page">
@@ -200,6 +271,71 @@ export function Paper({ settings, refreshToken, symbol, timeframe }: PaperProps)
             重置账户
           </Button>
         </div>
+      </div>
+
+      <div style={{ marginBottom: 16 }}>
+      <Card className="paper-guide">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+          <label className="select-field">
+            <span>交易品种</span>
+            <input
+              list="paper-symbol-options"
+              value={draftSymbol}
+              onChange={(event) => setDraftSymbol(event.target.value)}
+              placeholder="ETH/USDT:USDT"
+              aria-label="模拟盘交易品种"
+              style={{
+                border: 0,
+                background: 'transparent',
+                color: 'var(--text)',
+                fontFamily: 'var(--mono)',
+                fontSize: 12.5,
+                width: 150,
+                outline: 'none',
+              }}
+            />
+            <datalist id="paper-symbol-options">
+              {symbolOptions.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
+          </label>
+          <div className="segmented" role="group" aria-label="模拟盘周期">
+            {timeframeOptions.map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={item === draftTimeframe ? 'is-active' : ''}
+                aria-pressed={item === draftTimeframe}
+                onClick={() => setDraftTimeframe(item)}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+          <Button variant="primary" size="sm" onClick={applyMarket} loading={busy === 'market'}>
+            应用并切换模拟盘
+          </Button>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={syncChart}
+              onChange={(event) => setSyncChart(event.target.checked)}
+            />
+            同时同步顶栏看盘图表
+          </label>
+          <Badge tone="accent">当前生效：{state.symbol ?? '—'} · {state.timeframe ?? '—'}</Badge>
+        </div>
+        <div className="paper-guide-foot" style={{ borderTop: 0, paddingTop: 0 }}>
+          模拟盘品种与周期可在此自由选择，保存后重启服务也会保持；不影响顶栏看盘图表除非勾选上方“同时同步顶栏看盘图表”。
+          {hasPositionsOrPending
+            ? ` 当前有 ${positions.length} 个持仓、${state.pending_signals?.length ?? 0} 个待成交信号，切换周期会先弹确认并保留持仓与原周期保护。`
+            : ' 切换后模拟盘将从新市场的最新历史 K 线重新采纳（不补旧市场跳空单）。'}
+        </div>
+        {applyNotice && (
+          <div style={{ fontSize: 12, color: 'var(--green)' }} role="status">{applyNotice}</div>
+        )}
+      </Card>
       </div>
 
       {error && (

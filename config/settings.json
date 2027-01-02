@@ -65,8 +65,8 @@
   "paper": {
     "tick_seconds": 15,
     "confidence_buffer": 0,
-    "symbol": "BTC/USDT:USDT",
-    "timeframe": "15m",
+    "symbol": "ETH/USDT:USDT",
+    "timeframe": "1h",
     "auto_start": true
   },
   "evolution": {

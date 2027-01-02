@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pandas as pd
@@ -584,4 +585,108 @@ def test_apply_settings_keeps_market_and_warns_when_position_open(synthetic_sett
     desk.apply_settings(new_settings)
     assert desk.snapshot()["symbol"] == "DOGE/USDT:USDT"
     assert desk.snapshot()["timeframe"] == "1h"
+
+
+def test_legacy_override_disagreeing_with_paper_settings_is_ignored(synthetic_settings, tmp_path):
+    """Stale 15m override (no market_source) must not pin the desk after paper.* moves to 1h."""
+    settings_copy = synthetic_settings.model_copy(deep=True)
+    settings_copy.paper.symbol = "BTC/USDT:USDT"
+    settings_copy.paper.timeframe = "15m"
+    state_file = tmp_path / "paper_state.json"
+    desk = PaperDesk(settings_copy, MarketDataService(settings_copy), state_path=state_file)
+    desk._process(_bar_frame(DAY1, 3), _no_signals(), "15m")
+    # Inject an explicit-looking override pair but WITHOUT market_source (legacy file).
+    desk._symbol_override = "BTC/USDT:USDT"
+    desk._timeframe_override = "15m"
+    desk._market_source = None
+    desk._pending.append(_Signal(index=2))
+    desk._save_state()
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "market_source" not in raw or raw["market_source"] is None
+
+    # User updated settings.paper to ETH 1h.
+    new_settings = settings_copy.model_copy(deep=True)
+    new_settings.paper.symbol = "ETH/USDT:USDT"
+    new_settings.paper.timeframe = "1h"
+
+    calls: list[tuple[str, str]] = []
+
+    class _Data:
+        def candles(self, symbol, timeframe, limit=720):
+            calls.append((symbol, timeframe))
+            step = 3_600_000 if timeframe == "1h" else MS_15M
+            base = DAY1 + 5 * step
+            return pd.DataFrame(
+                [
+                    {"ts": base + i * step, "open": 200.0, "high": 201.0, "low": 199.0, "close": 200.0, "volume": 1.0}
+                    for i in range(4)
+                ]
+            )
+
+    rebuilt = PaperDesk(new_settings, _Data(), state_path=state_file)
+    assert rebuilt._symbol_override is None
+    assert rebuilt._timeframe_override is None
+    assert rebuilt._last_ts is None  # old market's cursor was not reused
+    assert rebuilt._pending == []  # old market's pending orders were dropped
+    rebuilt.tick()
+    assert calls[-1] == ("ETH/USDT:USDT", "1h")
+    snap = rebuilt.snapshot()
+    assert snap["symbol"] == "ETH/USDT:USDT"
+    assert snap["timeframe"] == "1h"
+    assert rebuilt._last_ts == DAY1 + 5 * 3_600_000 + 3 * 3_600_000
+
+
+def test_explicit_user_market_survives_restart_even_if_paper_settings_differ(synthetic_settings, tmp_path):
+    settings_copy = synthetic_settings.model_copy(deep=True)
+    state_file = tmp_path / "paper_state.json"
+    desk = PaperDesk(settings_copy, MarketDataService(settings_copy), state_path=state_file)
+    desk.set_market("SOL/USDT:USDT", "4h")
+    assert json.loads(state_file.read_text(encoding="utf-8"))["market_source"] == "explicit"
+
+    # Rebuild with different paper.* settings: explicit user choice wins.
+    other = settings_copy.model_copy(deep=True)
+    other.paper.symbol = "ETH/USDT:USDT"
+    other.paper.timeframe = "1h"
+    rebuilt = PaperDesk(other, MarketDataService(other), state_path=state_file)
+    snap = rebuilt.snapshot()
+    assert (snap["symbol"], snap["timeframe"]) == ("SOL/USDT:USDT", "4h")
+
+
+def test_apply_settings_trading_timeframe_change_is_independent_of_paper(synthetic_settings, tmp_path):
+    settings_copy = synthetic_settings.model_copy(deep=True)
+    settings_copy.trading.timeframe = "15m"
+    settings_copy.paper.symbol = "ETH/USDT:USDT"
+    settings_copy.paper.timeframe = "15m"
+    desk = PaperDesk(settings_copy, MarketDataService(settings_copy), state_path=tmp_path / "s.json")
+
+    # Only system trading.timeframe changed -> desk keeps paper.timeframe (15m).
+    changed_trading = settings_copy.model_copy(deep=True)
+    changed_trading.trading.timeframe = "4h"
+    desk.apply_settings(changed_trading)
+    assert desk.snapshot()["timeframe"] == "15m"
+
+    # Changing paper.timeframe while flat switches; with a position it keeps and warns.
+    changed_paper = changed_trading.model_copy(deep=True)
+    changed_paper.paper.timeframe = "1h"
+    desk.apply_settings(changed_paper)
+    assert desk.snapshot()["timeframe"] == "1h"
+    assert desk.settings.paper.timeframe == "1h"
+
+    desk._ledger.open_position(
+        symbol="ETH/USDT:USDT",
+        side="long",
+        quantity=0.1,
+        entry_price=100.0,
+        stop_price=90.0,
+        take_profit=130.0,
+        strategy="ifvg",
+        ts=DAY1,
+        leverage=10.0,
+    )
+    changed_paper2 = changed_paper.model_copy(deep=True)
+    changed_paper2.paper.timeframe = "30m"
+    desk.apply_settings(changed_paper2)
+    snap = desk.snapshot()
+    assert snap["timeframe"] == "1h"
+    assert any("平仓后自动跟随" in w for w in snap["warnings"])
 

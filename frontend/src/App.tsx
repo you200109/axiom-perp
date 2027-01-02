@@ -172,6 +172,14 @@ export default function App() {
     setUpdatedAt(new Date());
   }, []);
 
+  const onPaperMarketChange = useCallback((nextSymbol: string, nextTimeframe: string) => {
+    setSymbol(nextSymbol);
+    store('axiom.symbol', nextSymbol);
+    setTimeframe(nextTimeframe);
+    store('axiom.timeframe', nextTimeframe);
+    setRefreshToken((count) => count + 1);
+  }, []);
+
   const onSettingsSaved = useCallback((next: AppSettings) => {
     setSettings(next);
     setSettingsError(null);
@@ -314,7 +322,7 @@ export default function App() {
           )}
           {section === 'optimizer' && <Optimizer symbol={symbol} timeframe={timeframe} />}
           {section === 'paper' && (
-            <Paper settings={settings} refreshToken={refreshToken} symbol={symbol} timeframe={timeframe} />
+            <Paper settings={settings} refreshToken={refreshToken} onMarketChange={onPaperMarketChange} />
           )}
           {section === 'risk' && <Risk settings={settings} refreshToken={refreshToken} />}
           {section === 'settings' && <Settings onSaved={onSettingsSaved} />}

@@ -387,6 +387,7 @@ def _paper_market(
     timeframe: str = "",
     *,
     switch: bool = False,
+    persist: bool = False,
 ) -> dict[str, Any]:
     """Return the paper desk snapshot; switch market only on explicit ``switch=True``.
 
@@ -395,8 +396,11 @@ def _paper_market(
     not drag the live paper positions over to 4h.  Only ``POST /api/paper/start``
     or ``POST /api/paper/market`` applies an explicit market change (and the desk
     itself still refuses a timeframe change while positions/pending orders exist).
+    When ``persist=True`` the applied ``paper.symbol``/``paper.timeframe`` are
+    saved to ``settings.json`` so the user's choice survives a restart.
     """
     runtime = _state(request)
+    symbol = (symbol or "").strip()
     timeframe = (timeframe or "").strip().lower()
     if timeframe and timeframe not in _PAPER_TIMEFRAMES:
         raise HTTPException(status_code=422, detail=f"不支持的周期：{timeframe}")
@@ -406,7 +410,27 @@ def _paper_market(
             or runtime.settings.paper.symbol
             or runtime.settings.trading.default_symbol
         )
-        runtime.desk.set_market((symbol or current_symbol).strip(), timeframe or runtime.settings.paper.timeframe)
+        current_timeframe = (
+            getattr(runtime.desk, "_timeframe_override", None)
+            or runtime.settings.paper.timeframe
+            or runtime.settings.trading.timeframe
+        )
+        target_symbol = symbol or current_symbol
+        target_timeframe = timeframe or current_timeframe
+        # Positions/pending signals lock the timeframe (never relabel or drop them).
+        applied_tf = runtime.desk.set_market(target_symbol, target_timeframe)
+        snap = runtime.paper_snapshot()
+        effective_symbol = str(snap.get("symbol") or target_symbol)
+        effective_tf = str(applied_tf or snap.get("timeframe") or target_timeframe)
+        if persist and hasattr(runtime, "update_settings"):
+            try:
+                runtime.update_settings(
+                    {"paper": {"symbol": effective_symbol, "timeframe": effective_tf}}
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"模拟盘市场配置保存失败：{exc}") from exc
+            snap = runtime.paper_snapshot()
+        return snap
     return runtime.paper_snapshot()
 
 
@@ -426,10 +450,10 @@ def paper_set_market(
     symbol: str = Query(default="", max_length=32),
     timeframe: str = Query(default="", max_length=8),
 ) -> dict[str, Any]:
-    """Explicitly switch the market watched by the paper desk."""
+    """Explicitly switch and persist the market watched by the paper desk."""
     if not symbol and not timeframe:
         raise HTTPException(status_code=422, detail="请提供要切换的 symbol 或 timeframe。")
-    return _paper_market(request, symbol, timeframe, switch=True)
+    return _paper_market(request, symbol, timeframe, switch=True, persist=True)
 
 
 @router.get("/autotrade")
@@ -481,7 +505,7 @@ def paper_start(
     """Start the paper trading loop (explicitly switches to symbol/timeframe if given)."""
     runtime = _state(request)
     if symbol or timeframe:
-        _paper_market(request, symbol, timeframe, switch=True)
+        _paper_market(request, symbol, timeframe, switch=True, persist=True)
     runtime.desk.start()
     return runtime.paper_snapshot()
 

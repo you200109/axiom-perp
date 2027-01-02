@@ -727,6 +727,13 @@ export interface AppSettings {
     request_timeout_seconds?: number;
     cache_ttl_seconds?: number;
   };
+  paper?: {
+    tick_seconds?: number;
+    confidence_buffer?: number;
+    symbol?: string;
+    timeframe?: string;
+    auto_start?: boolean;
+  };
 }
 
 export const SYMBOLS = [

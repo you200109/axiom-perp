@@ -185,13 +185,20 @@ export const api = {
 
   optimizationStatus: (id: string) => request<OptimizerResult>(`/optimize/${encodeURIComponent(id)}`),
 
-  /** With ``market`` the paper desk follows the chart's symbol/timeframe. */
+  /** Current paper desk state. Query params never switch the desk's market. */
   paper: (market?: { symbol: string; timeframe: string }) =>
     request<PaperState>(
       market
         ? `/paper?symbol=${encodeURIComponent(market.symbol)}&timeframe=${encodeURIComponent(market.timeframe)}`
         : '/paper',
     ),
+  /** Explicitly switch and persist the paper desk's market. */
+  paperSetMarket: (market: { symbol?: string; timeframe?: string }) => {
+    const params = new URLSearchParams();
+    if (market.symbol) params.set('symbol', market.symbol);
+    if (market.timeframe) params.set('timeframe', market.timeframe);
+    return request<PaperState>(`/paper/market?${params.toString()}`, { method: 'POST' });
+  },
   paperStart: (market?: { symbol: string; timeframe: string }) =>
     request<PaperState>(
       market
