@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { forwardRef, memo, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import * as echarts from 'echarts';
 import {
   CandlestickSeries,
@@ -157,7 +157,13 @@ function signalMarker(signal: Signal, index: number): SeriesMarker<Time> | null 
   };
 }
 
-export function MarketChart({ data }: { data: DashboardData }) {
+export interface MarketChartHandle {
+  /** Incrementally update the forming last candle (and volume/EMA) via series.update(). */
+  updateLiveBar: (bar: number[] | null | undefined, fallbackPrice?: number | null, intervalMs?: number) => void;
+}
+
+export const MarketChart = memo(
+  forwardRef<MarketChartHandle, { data: DashboardData }>(function MarketChart({ data }, ref) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -169,6 +175,7 @@ export function MarketChart({ data }: { data: DashboardData }) {
   const dataKeyRef = useRef<string>('');
   const lastOverlaySignatureRef = useRef<string>('');
   const lastPayloadRef = useRef<ChartPayload | null>(null);
+  const liveTickRef = useRef<{ time: UTCTimestamp; open: number; high: number; low: number; close: number } | null>(null);
 
   const payload = useMemo<ChartPayload>(() => {
     const candles = data.candles;
@@ -296,11 +303,108 @@ export function MarketChart({ data }: { data: DashboardData }) {
       emaSeriesRef.current = null;
       chartRef.current = null;
       lastPayloadRef.current = null;
+      liveTickRef.current = null;
       dataKeyRef.current = '';
       lastOverlaySignatureRef.current = '';
       chart.remove();
     };
   }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      updateLiveBar(bar, fallbackPrice, intervalMs) {
+        const candleSeries = candleSeriesRef.current;
+        const volumeSeries = volumeSeriesRef.current;
+        const emaSeries = emaSeriesRef.current;
+        if (!candleSeries) return;
+
+        let ts: number | null = null;
+        let open: number | null = null;
+        let high: number | null = null;
+        let low: number | null = null;
+        let close: number | null = null;
+        let volume: number | null = null;
+
+        if (bar && bar.length >= 5) {
+          const nums = bar.slice(0, 6).map(Number);
+          const [t, o, h, l, c] = nums;
+          if (Number.isFinite(t) && t > 0 && [o, h, l, c].every(Number.isFinite) && c > 0) {
+            ts = Math.floor(t / 1000) * 1000;
+            open = o;
+            high = h;
+            low = l;
+            close = c;
+            volume = nums.length >= 6 && Number.isFinite(nums[5]) ? nums[5] : null;
+          }
+        }
+
+        if (close == null || ts == null) {
+          if (fallbackPrice == null || !Number.isFinite(fallbackPrice) || fallbackPrice <= 0) return;
+          const prev = liveTickRef.current ?? lastPayloadRef.current?.bars.at(-1) ?? null;
+          const baseTs = prev ? Number(prev.time) * 1000 : Math.floor(Date.now() / (intervalMs || 900_000)) * (intervalMs || 900_000);
+          ts = baseTs;
+          open = prev ? prev.open : fallbackPrice;
+          high = Math.max(prev ? prev.high : fallbackPrice, fallbackPrice);
+          low = Math.min(prev ? prev.low : fallbackPrice, fallbackPrice);
+          close = fallbackPrice;
+        }
+
+        const time = toTime(ts);
+        const prev = liveTickRef.current ?? lastPayloadRef.current?.bars.at(-1) ?? null;
+        if (prev && time < prev.time) return; // never rewind the series with a stale quote
+
+        let nextOpen = open as number;
+        let nextHigh = high as number;
+        let nextLow = low as number;
+        // If we moved onto a newer bar without a forming_bar payload, anchor open to close.
+        if (prev && time > prev.time && !(bar && bar.length >= 5)) {
+          nextOpen = close;
+          nextHigh = Math.max(nextOpen, close);
+          nextLow = Math.min(nextOpen, close);
+        }
+        if (prev && time > prev.time && bar && bar.length >= 5) {
+          // New bar opened via forming_bar: trust its OHLC.
+        }
+
+        candleSeries.update({ time, open: nextOpen, high: nextHigh, low: nextLow, close });
+        liveTickRef.current = { time, open: nextOpen, high: nextHigh, low: nextLow, close };
+
+        if (volumeSeries) {
+          if (volume != null && volume > 0) {
+            volumeSeries.update({
+              time,
+              value: volume,
+              color: close >= nextOpen ? hexToRgba(UP, 0.42) : hexToRgba(DOWN, 0.42),
+            });
+          } else if (prev && time > prev.time) {
+            volumeSeries.update({
+              time,
+              value: 0,
+              color: hexToRgba(UP, 0.42),
+            });
+          }
+        }
+
+        if (emaSeries) {
+          const emaList = lastPayloadRef.current?.ema ?? [];
+          const prevEmaLen = emaList.length;
+          let baseEma = close;
+          if (prevEmaLen > 0) {
+            // Anchor EMA on the last closed bar's EMA, never on its own running EMA (avoids drift).
+            baseEma =
+              prev && time > prev.time
+                ? emaList[prevEmaLen - 1].value
+                : prevEmaLen > 1
+                  ? emaList[prevEmaLen - 2].value
+                  : emaList[0].value;
+          }
+          emaSeries.update({ time, value: close * (2 / 22) + baseEma * (1 - 2 / 22) });
+        }
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -354,6 +458,7 @@ export function MarketChart({ data }: { data: DashboardData }) {
     }
     dataKeyRef.current = key;
     lastPayloadRef.current = payload;
+    liveTickRef.current = null; // next quote tick re-anchors from fresh dashboard data
     markers.setMarkers(payload.markers);
 
     if (dataChanged) {
@@ -588,7 +693,10 @@ export function MarketChart({ data }: { data: DashboardData }) {
       aria-label={`${data.symbol} ${data.timeframe} K线、流动性、订单块与失衡区域图`}
     />
   );
-}
+  }),
+);
+
+MarketChart.displayName = 'MarketChart';
 
 export function EquityChart({ result }: { result: BacktestResult }) {
   const option = useMemo<echarts.EChartsCoreOption>(() => {
