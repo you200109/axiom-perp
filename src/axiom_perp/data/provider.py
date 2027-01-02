@@ -10,6 +10,7 @@ system keeps working when the network is unavailable.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -45,6 +46,71 @@ class ProviderError(RuntimeError):
 
 
 LIVE_MICRO_CACHE_SECONDS = 2.0
+
+
+class _Lease:
+    """Request-scoped view of a provider's shared ``httpx.Client``.
+
+    Entering/exiting the lease never closes the underlying pool; it only binds
+    an optional per-request timeout override (same semantics as the previous
+    per-call short-lived ``httpx.Client(timeout=...)``).
+    """
+
+    __slots__ = ("_client", "_timeout")
+
+    def __init__(self, client: httpx.Client, timeout: float | None = None) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    def __enter__(self) -> "_Lease":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def get(self, url: str, params: dict | None = None):
+        if self._timeout is not None:
+            return self._client.get(url, params=params, timeout=self._timeout)
+        return self._client.get(url, params=params)
+
+
+class _HttpPool:
+    """Lazily created, thread-safe persistent ``httpx.Client`` per provider.
+
+    Building a fresh ``httpx.Client`` for every REST call forces a new TCP +
+    TLS handshake each time (measured 0.5–10 s per call on the local host vs
+    ~0.2 s over a kept-alive connection).  Reusing one pooled client keeps
+    connections alive (httpx defaults: up to 100 connections / 20 keep-alive)
+    while preserving the exact timeout semantics of the old per-call clients.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = float(timeout)
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+
+    def client(self) -> httpx.Client:
+        client = self._client
+        if client is not None and not getattr(client, "is_closed", False):
+            return client
+        with self._lock:
+            client = self._client
+            if client is None or getattr(client, "is_closed", False):
+                client = httpx.Client(timeout=self.timeout)
+                self._client = client
+            return client
+
+    def lease(self, timeout: float | None = None) -> _Lease:
+        return _Lease(self.client(), timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            client, self._client = self._client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # pragma: no cover - close must never raise
+                pass
 
 
 def _as_float(value: object, default: float = 0.0) -> float:
@@ -106,8 +172,13 @@ class BinanceFuturesProvider:
 
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
+        self._http = _HttpPool(timeout)
         self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
         self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    def close(self) -> None:
+        """Release the pooled HTTP connection (best effort)."""
+        self._http.close()
 
     def _fetch_klines_raw(self, symbol: str, interval: str, limit: int) -> list[list]:
         url = f"{self.BASE_URL}/fapi/v1/klines"
@@ -117,7 +188,7 @@ class BinanceFuturesProvider:
             "limit": int(min(max(limit, 1), 1500)),
         }
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params=params)
                 response.raise_for_status()
                 payload = response.json()
@@ -136,7 +207,7 @@ class BinanceFuturesProvider:
             return cached[0]
         url = f"{self.BASE_URL}/fapi/v1/ticker/24hr"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params={"symbol": key})
                 response.raise_for_status()
                 entry = response.json()
@@ -202,7 +273,7 @@ class BinanceFuturesProvider:
             "limit": int(min(max(limit, 10), 1500)),
         }
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params=params)
                 response.raise_for_status()
                 payload = response.json()
@@ -233,7 +304,7 @@ class BinanceFuturesProvider:
     def fetch_spec(self, symbol: str) -> InstrumentSpec:
         url = f"{self.BASE_URL}/fapi/v1/exchangeInfo"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url)
                 response.raise_for_status()
                 payload = response.json()
@@ -280,8 +351,13 @@ class BybitFuturesProvider:
 
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
+        self._http = _HttpPool(timeout)
         self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
         self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    def close(self) -> None:
+        """Release the pooled HTTP connection (best effort)."""
+        self._http.close()
 
     def fetch_ticker(self, symbol: str) -> dict[str, float]:
         """Live linear ticker from Bybit ``/v5/market/tickers`` (<=2s micro-cache)."""
@@ -292,7 +368,7 @@ class BybitFuturesProvider:
             return cached[0]
         url = f"{self.BASE_URL}/v5/market/tickers"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params={"category": "linear", "symbol": key})
                 response.raise_for_status()
                 payload = response.json()
@@ -336,7 +412,7 @@ class BybitFuturesProvider:
         if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
             return cached[0]
         try:
-            with httpx.Client(timeout=min(self.timeout, 4.0)) as client:
+            with self._http.lease(timeout=min(self.timeout, 4.0)) as client:
                 response = client.get(
                     f"{self.BASE_URL}/v5/market/kline",
                     params={
@@ -377,7 +453,7 @@ class BybitFuturesProvider:
             "limit": int(min(max(limit, 10), 1000)),
         }
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params=params)
                 response.raise_for_status()
                 payload = response.json()
@@ -395,7 +471,7 @@ class BybitFuturesProvider:
         url = f"{self.BASE_URL}/v5/market/instruments-info"
         params = {"category": "linear", "symbol": base_symbol(symbol)}
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(url, params=params)
                 response.raise_for_status()
                 payload = response.json()
@@ -441,9 +517,14 @@ class GateFuturesProvider:
 
     def __init__(self, timeout: float = 8.0) -> None:
         self.timeout = timeout
+        self._http = _HttpPool(timeout)
         self._contract_cache: dict[str, dict] = {}
         self._ticker_cache: dict[str, tuple[dict[str, float], float]] = {}
         self._forming_cache: dict[tuple[str, str], tuple[list[float] | None, float]] = {}
+
+    def close(self) -> None:
+        """Release the pooled HTTP connection (best effort)."""
+        self._http.close()
 
     @staticmethod
     def contract_name(symbol: str) -> str:
@@ -461,7 +542,7 @@ class GateFuturesProvider:
         if cached is not None and now - cached.get("_fetched_at", 0.0) < 3600.0:
             return cached
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(f"{self.BASE_URL}/api/v4/futures/usdt/contracts/{contract}")
                 response.raise_for_status()
                 payload = response.json()
@@ -484,7 +565,7 @@ class GateFuturesProvider:
         step = timeframe_to_ms(timeframe) // 1000
         wanted = max(1, int(limit))
         rows: list[dict] = []
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._http.lease() as client:
             to_ts = int(pd.Timestamp.utcnow().timestamp())
             while len(rows) < wanted:
                 params: dict[str, object] = {
@@ -530,7 +611,7 @@ class GateFuturesProvider:
     def fetch_spec(self, symbol: str) -> InstrumentSpec:
         contract = self.contract_name(symbol)
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(f"{self.BASE_URL}/api/v4/futures/usdt/contracts/{contract}")
                 response.raise_for_status()
                 payload = response.json()
@@ -581,7 +662,7 @@ class GateFuturesProvider:
         if cached is not None and now - cached[1] < LIVE_MICRO_CACHE_SECONDS:
             return cached[0]
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(
                     f"{self.BASE_URL}/api/v4/futures/usdt/tickers", params={"contract": contract}
                 )
@@ -636,7 +717,7 @@ class GateFuturesProvider:
             return cached[0]
         multiplier = self._quanto_multiplier(symbol)
         try:
-            with httpx.Client(timeout=min(self.timeout, 4.0)) as client:
+            with self._http.lease(timeout=min(self.timeout, 4.0)) as client:
                 response = client.get(
                     f"{self.BASE_URL}/api/v4/futures/usdt/candlesticks",
                     params={"contract": contract, "interval": interval, "limit": 2},
@@ -676,7 +757,7 @@ class GateFuturesProvider:
         """Funding rate history as ``[{"ts": ms, "rate": fraction}, ...]``."""
         contract = self.contract_name(symbol)
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._http.lease() as client:
                 response = client.get(
                     f"{self.BASE_URL}/api/v4/futures/usdt/funding_rate",
                     params={"contract": contract, "limit": int(min(max(limit, 1), 1000))},
@@ -1030,6 +1111,17 @@ class ResilientProvider:
         self._synthetic = SyntheticProvider()
         self.last_source = "synthetic"
         self.last_error: str | None = None
+
+    def close(self) -> None:
+        """Close every live provider's pooled HTTP connections (best effort)."""
+        for provider in self._live.values():
+            closer = getattr(provider, "close", None)
+            if closer is None:
+                continue
+            try:
+                closer()
+            except Exception:  # pragma: no cover - close must never raise
+                pass
 
     @staticmethod
     def _normalise_requested(provider: str) -> str:

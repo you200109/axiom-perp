@@ -87,6 +87,7 @@ class _MockClient:
         self._routes = routes
         self._calls = calls
         self._timeout = timeout
+        self.timeouts = []
 
     def __enter__(self):
         return self
@@ -94,8 +95,9 @@ class _MockClient:
     def __exit__(self, *exc):
         return False
 
-    def get(self, url, params=None):
+    def get(self, url, params=None, timeout=None):
         self._calls.append((url, dict(params or {})))
+        self.timeouts.append(timeout)
         for suffix, payload in self._routes.items():
             if suffix in url:
                 return _mock_response(payload(params) if callable(payload) else payload)
@@ -548,3 +550,160 @@ def test_save_settings_rejects_invalid_provider_without_touching_disk(tmp_path, 
     with pytest.raises(ValidationError):
         save_settings({"data": {"provider": "ccxt:"}}, path=path)
     assert path.read_text(encoding="utf-8") == before
+
+
+# --------------------------------------------- persistent HTTP connection pool
+def _counting_client_factory(monkeypatch, routes, calls):
+    import axiom_perp.data.provider as provider_module
+
+    created: list[object] = []
+
+    class _PersistentMockClient(_MockClient):
+        def __init__(self, timeout=8.0):
+            super().__init__(routes, calls, timeout=timeout)
+            self.is_closed = False
+            self.closed = False
+            created.append(self)
+
+        def close(self):
+            self.closed = True
+            self.is_closed = True
+
+    monkeypatch.setattr(
+        provider_module.httpx, "Client", lambda timeout=8.0: _PersistentMockClient(timeout)
+    )
+    return created
+
+
+def _gate_routes():
+    def _ticker_payload(params):
+        return [
+            {
+                "contract": params.get("contract", "BTC_USDT"),
+                "last": "47100.0",
+                "mark_price": "47095.0",
+                "index_price": "47102.0",
+                "change_percentage": "-4.2",
+                "high_24h": "49600.0",
+                "low_24h": "46300.0",
+                "volume_24h": "670000000",
+                "volume_24h_base": "14200",
+                "volume_24h_quote": "3260000000",
+                "funding_rate": "0.00001",
+            }
+        ]
+
+    def _kline_payload(params):
+        return [
+            {"t": 1700000000, "o": "47000", "h": "47100", "l": "46950", "c": "47080", "v": 1000},
+            {"t": 1700000900, "o": "47080", "h": "47150", "l": "47020", "c": "47090", "v": 2000},
+        ]
+
+    return {
+        "/api/v4/futures/usdt/tickers": _ticker_payload,
+        "/api/v4/futures/usdt/candlesticks": _kline_payload,
+        "/api/v4/futures/usdt/contracts/BTC_USDT": {
+            "name": "BTC_USDT", "quanto_multiplier": "0.0001", "order_price_round": "0.1"
+        },
+    }
+
+
+def test_gate_provider_reuses_one_persistent_http_client_and_closes_it(monkeypatch):
+    calls = []
+    created = _counting_client_factory(monkeypatch, _gate_routes(), calls)
+    prov = GateFuturesProvider(timeout=3.0)
+    assert created == []  # lazy: no connection until the first request
+
+    prov.fetch_ticker(SYMBOL)
+    prov.fetch_ticker(SYMBOL)  # micro-cache hit -> no extra request
+    prov.fetch_forming_bar(SYMBOL, "15m")
+    prov.fetch_candles(SYMBOL, "15m", 10)
+    prov.fetch_spec(SYMBOL)
+
+    # One client for every request instead of one per call (TCP+TLS per call).
+    assert len(created) == 1
+    assert created[0].closed is False
+    assert sum("tickers" in url for url, _ in calls) == 1
+    assert len(calls) >= 5
+    # Timeout semantics preserved: normal requests use the client default,
+    # forming-bar calls keep the per-request min(timeout, 4.0) override.
+    assert set(created[0].timeouts) == {None, 3.0}
+
+    prov.close()
+    assert created[0].closed is True
+    # After closing, the next real request lazily creates a fresh pooled client.
+    prov._ticker_cache.clear()
+    prov.fetch_ticker(SYMBOL)
+    assert len(created) == 2
+
+
+def test_gate_provider_pool_single_client_under_concurrent_requests(monkeypatch):
+    import threading
+
+    calls = []
+    created = _counting_client_factory(monkeypatch, _gate_routes(), calls)
+    prov = GateFuturesProvider(timeout=3.0)
+    barrier = threading.Barrier(6)
+    errors: list[BaseException] = []
+
+    def _worker(index: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            prov.fetch_ticker(f"COIN{index}/USDT:USDT")
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    # All six concurrent first requests share one lazily-created client.
+    assert len(created) == 1
+    assert len(calls) == 6
+    prov.close()
+
+
+def test_live_providers_binance_and_bybit_reuse_persistent_clients(monkeypatch):
+    calls = []
+    created = _counting_client_factory(
+        monkeypatch,
+        {
+            "/fapi/v1/ticker/24hr": {
+                "symbol": "BTCUSDT", "lastPrice": "47123.4", "priceChangePercent": "2.35",
+                "highPrice": "48000.0", "lowPrice": "45000.0", "volume": "1234.5",
+                "quoteVolume": "58000000.0",
+            },
+            "/v5/market/tickers": {
+                "result": {"list": [{
+                    "symbol": "BTCUSDT", "lastPrice": "47100.5", "markPrice": "47099.0",
+                    "indexPrice": "47101.0", "price24hPcnt": "0.0125",
+                    "highPrice24h": "47600", "lowPrice24h": "46000",
+                    "volume24h": "5000", "turnover24h": "235000000", "fundingRate": "0.0001",
+                }]}
+            },
+        },
+        calls,
+    )
+    binance = BinanceFuturesProvider(timeout=3.0)
+    binance.fetch_ticker(SYMBOL)
+    binance._ticker_cache.clear()
+    binance.fetch_ticker(SYMBOL)
+    bybit = BybitFuturesProvider(timeout=3.0)
+    bybit.fetch_ticker(SYMBOL)
+    bybit._ticker_cache.clear()
+    bybit.fetch_ticker(SYMBOL)
+    # One pooled client per provider, reused by later requests.
+    assert len(created) == 2
+    assert len(calls) == 4
+    binance.close()
+    bybit.close()
+    assert all(client.closed for client in created)
+
+
+def test_resilient_close_closes_every_live_provider_pool():
+    p = ResilientProvider(provider="gate", fallback_synthetic=False)
+    for provider in p._live.values():
+        assert hasattr(provider, "close")
+    p.close()  # never raises even when no client was ever created
