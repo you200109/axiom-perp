@@ -1,24 +1,35 @@
-"""Tests for fast quote/dashboard endpoints, micro caches and settings consistency."""
+"""Tests for fresh-compute quote/dashboard endpoints, concurrent micro cards and settings consistency."""
 
 from __future__ import annotations
 
 import json
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 import axiom_perp.config as config_module
-from axiom_perp.data.gate_micro import GateMicroError
 
 
 # ------------------------------------------------------------------- /api/quote
-def test_quote_endpoint_fields_and_cache_speed(app_client):
-    t0 = time.perf_counter()
-    first = app_client.get("/api/quote", params={"symbol": "BTC/USDT:USDT", "timeframe": "15m"})
-    cold_ms = (time.perf_counter() - t0) * 1000.0
-    assert first.status_code == 200
-    body = first.json()
+def test_quote_endpoint_computes_fresh_on_every_call(app_client, monkeypatch):
+    runtime = app_client.app.state.runtime
+    calls: dict[str, list[str]] = {"ticker": [], "forming_bar": []}
+    real_ticker = runtime.data.ticker
+    real_forming = runtime.data.forming_bar
+
+    def counting_ticker(symbol):
+        calls["ticker"].append(threading.current_thread().name)
+        return real_ticker(symbol)
+
+    def counting_forming(symbol, timeframe):
+        calls["forming_bar"].append(threading.current_thread().name)
+        return real_forming(symbol, timeframe)
+
+    monkeypatch.setattr(runtime.data, "ticker", counting_ticker)
+    monkeypatch.setattr(runtime.data, "forming_bar", counting_forming)
+
+    params = {"symbol": "BTC/USDT:USDT", "timeframe": "15m"}
     required = {
         "price",
         "mark_price",
@@ -31,25 +42,29 @@ def test_quote_endpoint_fields_and_cache_speed(app_client):
         "last_closed_bar",
         "candles",
         "ts",
+        "stale",
         "source",
     }
-    assert required <= set(body)
-    assert body["symbol"] == "BTC/USDT:USDT"
-    assert body["timeframe"] == "15m"
-    assert body["price"] > 0
-    assert isinstance(body["ts"], int)
-    assert body["source"] == "synthetic"
-
-    t1 = time.perf_counter()
-    second = app_client.get("/api/quote", params={"symbol": "BTC/USDT:USDT", "timeframe": "15m"})
-    warm_ms = (time.perf_counter() - t1) * 1000.0
-    assert second.status_code == 200
-    assert warm_ms < 100.0, f"cached /api/quote took {warm_ms:.1f}ms (cold {cold_ms:.1f}ms)"
+    for expected in (1, 2):
+        response = app_client.get("/api/quote", params=params)
+        assert response.status_code == 200
+        body = response.json()
+        assert required <= set(body)
+        assert body["symbol"] == "BTC/USDT:USDT"
+        assert body["timeframe"] == "15m"
+        assert body["price"] > 0
+        assert isinstance(body["ts"], int)
+        assert body["source"] == "synthetic"
+        assert body["stale"] is False
+        # No response cache: every call really asks the data layer for a fresh
+        # ticker and forming bar (submitted concurrently on the I/O pool).
+        assert len(calls["ticker"]) == expected
+        assert len(calls["forming_bar"]) == expected
+    assert all(name.startswith("axiom-io") for name in calls["ticker"] + calls["forming_bar"])
 
 
 def test_quote_endpoint_uses_forming_bar_without_smc_engine(app_client, monkeypatch):
     runtime = app_client.app.state.runtime
-    runtime.clear_response_caches()
 
     import axiom_perp.api.state as state_module
 
@@ -80,51 +95,70 @@ def test_quote_endpoint_uses_forming_bar_without_smc_engine(app_client, monkeypa
     assert body["mark_price"] == 103.9
     assert body["change_pct"] == pytest.approx(1.25)
     assert body["forming_bar"] == [1_700_000_000_000, 100.0, 105.0, 99.0, 104.0, 12.5]
+    assert body["stale"] is False
 
 
 # ----------------------------------------------------------------- /api/dashboard
-def test_dashboard_caches_smc_structure_and_returns_fast(app_client, monkeypatch):
+def test_dashboard_recomputes_every_call(app_client, monkeypatch):
     import axiom_perp.api.state as state_module
 
     runtime = app_client.app.state.runtime
-    runtime.invalidate_dashboard_cache()
     real_engine = state_module.SMCEngine
-    calls = {"n": 0}
+    engine_calls = {"run": 0}
 
     class _CountingEngine(real_engine):
         def run(self, *args, **kwargs):
-            calls["n"] += 1
+            engine_calls["run"] += 1
             return super().run(*args, **kwargs)
 
     monkeypatch.setattr(state_module, "SMCEngine", _CountingEngine)
-    first = app_client.get("/api/dashboard", params={"symbol": "BTC/USDT:USDT", "timeframe": "15m"})
-    assert first.status_code == 200
 
-    times = []
-    for _ in range(5):
-        t0 = time.perf_counter()
-        resp = app_client.get("/api/dashboard", params={"symbol": "BTC/USDT:USDT", "timeframe": "15m"})
-        times.append((time.perf_counter() - t0) * 1000.0)
-        assert resp.status_code == 200
-        body = resp.json()
+    candle_calls: list[tuple[int, bool]] = []
+    real_candles = runtime.data.candles
+
+    def counting_candles(symbol, timeframe, limit=500, force=False):
+        candle_calls.append((int(limit), bool(force)))
+        return real_candles(symbol, timeframe, limit, force)
+
+    monkeypatch.setattr(runtime.data, "candles", counting_candles)
+
+    params = {"symbol": "BTC/USDT:USDT", "timeframe": "15m"}
+    for expected in (1, 2, 3):
+        response = app_client.get("/api/dashboard", params=params)
+        assert response.status_code == 200
+        body = response.json()
         assert body["candles"][-1][4] > 0
-        assert body["orderbook"] is not None
-        assert body["footprint"] is not None
-        assert body["gex"] is not None
-        assert "micro_source" in body
+        assert len(body["closed_candles"]) == 720
+        assert {"swings", "structure", "fvgs", "order_blocks", "liquidity", "ote"} <= set(
+            body["overlays"]
+        )
+        assert isinstance(body["signals"], list)
+        assert body["stats"]["timeframe"] == "15m"
+        assert "micro_source" in body and "micro_sources" in body
+        for key in ("orderbook", "gex", "footprint", "derivatives"):
+            card = body[key]
+            assert isinstance(card, dict)
+            assert "available" in card
+            assert card.get("stale") is not True
+            assert card.get("pending") is not True
+        # No dashboard TTL cache: every call runs the engine once and forces
+        # exactly one fresh 720-bar candle fetch.
+        assert engine_calls["run"] == expected
+        forced = [limit for limit, force in candle_calls if force]
+        assert forced.count(720) == expected
 
-    assert calls["n"] == 1, f"SMC engine ran {calls['n']} times inside the 4s dashboard TTL"
-    assert max(times) < 200.0, f"warm dashboard latencies: {times}"
 
-
-def test_micro_cards_background_prefetch_never_blocks_request(app_client, monkeypatch):
+def test_micro_cards_fetch_fresh_concurrently(app_client, monkeypatch):
     runtime = app_client.app.state.runtime
-    release = __import__("threading").Event()
     calls = {"n": 0}
+    threads: list[str] = []
+    lock = threading.Lock()
 
     def _slow_card(kind, symbol, timeframe, exchange):
-        calls["n"] += 1
-        release.wait(timeout=5.0)
+        with lock:
+            calls["n"] += 1
+            threads.append(threading.current_thread().name)
+        time.sleep(0.2)
         return {
             "available": True,
             "source": "fake-gate",
@@ -134,37 +168,19 @@ def test_micro_cards_background_prefetch_never_blocks_request(app_client, monkey
         }
 
     monkeypatch.setattr(runtime, "_fetch_micro_card", _slow_card)
-    with runtime._cache_lock:
-        runtime._micro_cache.clear()
-        runtime._micro_inflight.clear()
-
-    # Cold cache: placeholders are returned within the 1.2s budget while
-    # background threads keep running; request thread never waits 5s.
-    t0 = time.perf_counter()
-    cards = runtime.micro_cards_snapshot("BTC/USDT:USDT", "15m")
-    cold_ms = (time.perf_counter() - t0) * 1000.0
-    assert cold_ms < 1_800.0, f"cold micro_cards_snapshot blocked {cold_ms:.0f}ms"
-    assert set(cards) == {"orderbook", "gex", "footprint", "derivatives"}
-
-    # Let the background fetch finish and populate cache.
-    release.set()
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+    order = ["orderbook", "gex", "footprint", "derivatives"]
+    for expected_round, expected_calls in ((1, 4), (2, 8)):
+        t0 = time.perf_counter()
         cards = runtime.micro_cards_snapshot("BTC/USDT:USDT", "15m")
-        if all(card.get("available") for card in cards.values()):
-            break
-        time.sleep(0.05)
-    assert all(card.get("available") for card in cards.values())
-
-    # Expire all TTLs -> stale cached values return immediately while refreshing in background.
-    monkeypatch.setattr("axiom_perp.api.state.MICRO_TTLS", {k: 0.0 for k in ("orderbook", "footprint", "gex", "derivatives")})
-    release.clear()
-    t1 = time.perf_counter()
-    stale = runtime.micro_cards_snapshot("BTC/USDT:USDT", "15m")
-    stale_ms = (time.perf_counter() - t1) * 1000.0
-    release.set()
-    assert stale_ms < 100.0, f"stale micro_cards_snapshot took {stale_ms:.1f}ms"
-    assert all(card.get("stale") is True and card.get("available") for card in stale.values())
+        elapsed = time.perf_counter() - t0
+        assert list(cards.keys()) == order
+        # No TTL cache: every call fetches all four cards again.
+        assert calls["n"] == expected_calls
+        # Concurrent: wall time ≈ one card (0.2s), not the sum (0.8s).
+        assert elapsed < 0.65, f"micro cards ran serially: {elapsed:.2f}s"
+        assert all(card["available"] for card in cards.values())
+        assert all(card.get("stale") is not True and card.get("pending") is not True for card in cards.values())
+    assert len(set(threads)) == 4  # four pool threads worked in parallel
 
 
 # ------------------------------------------------------- update_settings consistency
@@ -222,7 +238,7 @@ def test_min_confidence_still_validated(app_client):
 
 
 # --------------------------------------------------------------- reload_settings
-def test_reload_settings_calls_data_reconfigure_and_clears_caches(app_client, monkeypatch):
+def test_reload_settings_calls_data_reconfigure(app_client, monkeypatch):
     runtime = app_client.app.state.runtime
     real_load = config_module.load_settings
     calls = []

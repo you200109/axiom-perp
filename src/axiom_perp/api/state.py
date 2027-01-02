@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
 import os
 import threading
-import time
 from collections import deque
 from datetime import datetime, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -45,14 +43,8 @@ LOGGER = logging.getLogger("axiom.state")
 class MarketDataUnavailableError(RuntimeError):
     """Raised when no candle frame can be obtained for the dashboard."""
 
-MICRO_TTLS = {
-    "orderbook": 3.0,
-    "footprint": 10.0,
-    "gex": 60.0,
-    "derivatives": 20.0,
-}
-QUOTE_TTL_SECONDS = 1.5
-DASHBOARD_TTL_SECONDS = 4.0
+_MICRO_KINDS: tuple[str, ...] = ("orderbook", "gex", "footprint", "derivatives")
+_QUOTE_UNSET = object()
 
 
 def _storage_path():
@@ -144,20 +136,10 @@ class AppState:
         self.live.bind_storage(self.storage)
         self.auto_trader = AutoTrader(self)
         self.last_settings_warnings: list[str] = []
-        self._cache_lock = threading.RLock()
-        self._micro_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-        self._micro_inflight: set[str] = set()
-        self._micro_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="axiom-micro-bg")
-        self._quote_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-        self._quote_inflight: set[tuple[str, str]] = set()
-        self._quote_active: dict[tuple[str, str], float] = {}
-        self._quote_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="axiom-quote-bg")
-        self._quote_fetch_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="axiom-quote-io")
-        self._quote_warmer_stop = threading.Event()
-        self._quote_warmer_thread: threading.Thread | None = None
-        self._dashboard_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-        self._dashboard_inflight: set[tuple[str, str]] = set()
-        self._dashboard_lock = threading.RLock()
+        # Concurrent I/O pool shared by /api/quote and /api/dashboard: every
+        # request submits its exchange/data fetches here so wall time is the
+        # slowest request instead of the sum.  No response caches exist.
+        self._io_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="axiom-io")
         self._okx_book_monitor = OrderBookMonitor(big_multiplier=5.0, min_event_notional=50_000.0)
         self._micro_timeout_sync(self.settings)
         self._live_heartbeat_stop = threading.Event()
@@ -202,12 +184,18 @@ class AppState:
         except Exception:  # pragma: no cover - never block settings reload
             pass
         self._micro_timeout_sync(new_settings)
-        self.clear_response_caches()
         return new_settings
 
     def _micro_timeout_sync(self, settings: Settings) -> None:
-        """Keep Gate microstructure timeouts bounded (~2s) so snapshots stay quick."""
-        timeout = min(max(1.0, float(settings.data.request_timeout_seconds or 8.0)), 2.5)
+        """Keep the microstructure / OKX HTTP clients on the configured timeout.
+
+        No artificial short cap: a hard 2.5s/3s clamp made legitimately slow
+        public responses (e.g. a large option chain over a slow link) fail the
+        TLS handshake/read and pushed the whole micro family into its 30s
+        failure cooldown — hiding real data instead of reporting it.  The data
+        layer's configured ``request_timeout_seconds`` is the only time bound.
+        """
+        timeout = max(1.0, float(settings.data.request_timeout_seconds or 8.0))
         micro = self.micro
         if hasattr(micro, "timeout"):
             try:
@@ -220,17 +208,9 @@ class AppState:
         okx = self.okx
         if hasattr(okx, "timeout"):
             try:
-                okx.timeout = min(max(1.0, float(settings.data.request_timeout_seconds or 8.0)), 3.0)
+                okx.timeout = timeout
             except Exception:  # pragma: no cover
                 pass
-
-    def clear_response_caches(self) -> None:
-        """Drop cached quote / dashboard / microstructure payloads."""
-        with self._cache_lock:
-            self._micro_cache.clear()
-            self._quote_cache.clear()
-        with self._dashboard_lock:
-            self._dashboard_cache.clear()
 
     def update_settings(self, patch: dict[str, Any]) -> Settings:
         """Persist a settings patch and refresh every dependent service."""
@@ -1018,158 +998,93 @@ class AppState:
             }
         return {"available": False, "reason": f"未知的微观卡片: {kind}"}
 
-    @staticmethod
-    def _placeholder_micro_card(kind: str, symbol: str, note: str) -> dict[str, Any]:
-        base: dict[str, Any] = {
-            "available": False,
-            "pending": True,
-            "stale": True,
-            "symbol": symbol,
-            "reason": note,
-            "updated_at": utc_now_ms(),
-        }
-        if kind == "orderbook":
-            base.update({"source": "gate", "micro_source": "gate", "events": [], "monitor": {}})
-        elif kind == "gex":
-            base.update(
-                {
-                    "source": "gate_options",
-                    "micro_source": "gate_options",
-                    "underlying": option_underlying(symbol),
-                    "notes": [],
-                    "as_of": utc_now_ms() // 1000,
-                }
+    def _submit_micro_cards(
+        self, symbol: str, timeframe: str
+    ) -> dict[str, Future]:
+        """Start all four microstructure/derivative cards on the I/O pool."""
+        exchange = self.settings.execution.exchange
+        return {
+            kind: self._io_pool.submit(
+                self._fetch_micro_card, kind, symbol, timeframe, exchange
             )
-        elif kind == "footprint":
-            base.update({"source": "gate", "micro_source": "gate", "mode": "pending", "bars": []})
-        else:
-            base.update({"source": "coinglass", "micro_source": "coinglass"})
-        return base
+            for kind in _MICRO_KINDS
+        }
 
-    def _schedule_micro_refresh(
-        self, key: str, kind: str, symbol: str, timeframe: str, exchange: str
-    ) -> None:
-        with self._cache_lock:
-            if key in self._micro_inflight:
-                return
-            self._micro_inflight.add(key)
-
-        def _work() -> None:
+    def _collect_micro_cards(
+        self, futures: dict[str, Future]
+    ) -> dict[str, dict[str, Any]]:
+        """Wait for the submitted cards (wall time = slowest card) in stable order."""
+        result: dict[str, dict[str, Any]] = {}
+        for kind, future in futures.items():
             try:
-                value = self._fetch_micro_card(kind, symbol, timeframe, exchange)
-                with self._cache_lock:
-                    self._micro_cache[key] = (time.monotonic(), value)
-            except Exception:  # pragma: no cover - guarded inside _fetch_micro_card
-                LOGGER.exception("micro card %s refresh failed", kind)
-            finally:
-                with self._cache_lock:
-                    self._micro_inflight.discard(key)
-
-        try:
-            self._micro_pool.submit(_work)
-        except RuntimeError:  # pool already shut down
-            with self._cache_lock:
-                self._micro_inflight.discard(key)
+                card = future.result()
+            except Exception as exc:  # noqa: BLE001 - never break the dashboard
+                card = {
+                    "available": False,
+                    "source": "gate" if kind != "derivatives" else "coinglass",
+                    "reason": f"{kind} 快照失败: {exc}",
+                }
+            result[kind] = card
+        return result
 
     def micro_cards_snapshot(
         self, symbol: str, timeframe: str
     ) -> dict[str, dict[str, Any]]:
-        """Return cached micro cards immediately; refresh stale ones in background.
+        """Fetch the four microstructure/derivative cards fresh, concurrently.
 
-        Fresh cache entries (orderbook 3s, footprint 10s, gex 60s, derivatives 20s)
-        are returned as-is.  Stale entries are returned immediately with
-        ``stale=True`` while a background worker refreshes them; only a cold cache
-        waits briefly (at most ~1.2s total, then returns graceful placeholders
-        while the background fetch keeps going).  If no Gate/OKX micro client is
-        enabled (tests / ``AXIOM_MICROSTRUCTURE=off``), orderbook and gex run inline
-        because they are pure local checks (<1ms), and footprint uses the local
-        OHLCV candle cache so the offline card still renders bars.
+        Every call really fetches each card (orderbook / gex / footprint /
+        derivatives) on the shared I/O pool, so wall time is the slowest card
+        rather than the sum.  Cards report their real result or their real
+        failure reason (``available=False`` + ``reason``); there is no TTL
+        cache, no background refresh and no pending placeholder.  If no
+        Gate/OKX micro client is enabled (tests / ``AXIOM_MICROSTRUCTURE=off``),
+        orderbook and gex run inline because they are pure local checks
+        (<1ms), and footprint falls back to the local OHLCV candles.
         """
-        exchange = self.settings.execution.exchange
-        specs = [
-            ("orderbook", f"orderbook:{symbol}"),
-            ("gex", f"gex:{symbol}"),
-            ("footprint", f"footprint:{symbol}"),
-            ("derivatives", f"derivatives:{symbol}:{exchange}"),
-        ]
-        now = time.monotonic()
-        result: dict[str, dict[str, Any]] = {}
-        missing: list[tuple[str, str]] = []
-        for kind, key in specs:
-            with self._cache_lock:
-                entry = self._micro_cache.get(key)
-            ttl = MICRO_TTLS[kind]
-            if entry is not None and now - entry[0] < ttl:
-                result[kind] = entry[1]
-                continue
-            missing.append((kind, key))
-            if entry is not None:
-                stale_value = dict(entry[1])
-                stale_value["stale"] = True
-                result[kind] = stale_value
-                self._schedule_micro_refresh(key, kind, symbol, timeframe, exchange)
+        return self._collect_micro_cards(self._submit_micro_cards(symbol, timeframe))
 
-        if not missing:
-            return result
-
-        # Every cold miss runs on the background pool (never on the request
-        # thread); we give the cold batch a shared ~1.2s budget to land real
-        # results (fast/disabled clients finish in a few ms, slow network calls
-        # fall back to placeholders while the worker keeps running).
-        background_only: list[tuple[str, str]] = []
-        for kind, key in missing:
-            with self._cache_lock:
-                already_cached = key in self._micro_cache
-            if not already_cached:
-                background_only.append((kind, key))
-                self._schedule_micro_refresh(key, kind, symbol, timeframe, exchange)
-
-        deadline = time.monotonic() + 1.2
-        for kind, key in background_only:
-            while True:
-                with self._cache_lock:
-                    entry = self._micro_cache.get(key)
-                    pending = key in self._micro_inflight
-                if entry is not None and not entry[1].get("pending"):
-                    result[kind] = entry[1]
-                    break
-                if not pending:
-                    # Worker already finished (even if result was marked stale).
-                    if entry is not None:
-                        result[kind] = entry[1]
-                        break
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.02, remaining))
-            if kind not in result:
-                result[kind] = self._placeholder_micro_card(
-                    kind, symbol, "后台正在拉取最新快照，稍后自动刷新…"
-                )
-        # Keep insertion order stable for the UI.
-        return {kind: result[kind] for kind, _ in specs if kind in result}
-
-    def _compute_quote(self, symbol: str, timeframe: str) -> dict[str, Any]:
-        # Fetch ticker and forming bar concurrently so a cache miss costs
-        # max(ticker, forming_bar) rather than the sum of two REST round-trips.
-        t_ticker = self._quote_fetch_pool.submit(self.data.ticker, symbol)
-        t_forming = self._quote_fetch_pool.submit(self.data.forming_bar, symbol, timeframe)
-        t_candles = self._quote_fetch_pool.submit(
-            self.data.candles, symbol, timeframe, 720, False
-        )
+    @staticmethod
+    def _future_or_none(future: Future) -> Any:
+        """Return a task result, degrading an I/O failure to ``None``."""
         try:
-            ticker = t_ticker.result(timeout=5.0)
-        except Exception:  # noqa: BLE001
-            ticker = None
-        try:
-            forming_bar = t_forming.result(timeout=5.0)
-        except Exception:  # noqa: BLE001
-            forming_bar = None
-        try:
-            frame = t_candles.result(timeout=5.0)
-        except Exception:  # noqa: BLE001 - quote must not fail if candle fetch fails
-            frame = None
+            return future.result()
+        except Exception:  # noqa: BLE001 - network failure degrades gracefully
+            return None
+
+    def _compute_quote(
+        self,
+        symbol: str,
+        timeframe: str,
+        *,
+        ticker: Any = _QUOTE_UNSET,
+        forming_bar: Any = _QUOTE_UNSET,
+        frame: Any = _QUOTE_UNSET,
+    ) -> dict[str, Any]:
+        """Compute a live quote from ticker + forming bar + last closed bars.
+
+        Missing inputs are fetched concurrently on the shared I/O pool so the
+        wait is the slowest exchange call, not the sum.  There is no response
+        cache and no background warmer: every call really computes.  The only
+        protection against a hung exchange is the data layer's own HTTP
+        timeout; a failed request degrades to ``None`` inputs.
+        """
+        futures: dict[str, Future] = {}
+        if ticker is _QUOTE_UNSET:
+            futures["ticker"] = self._io_pool.submit(self.data.ticker, symbol)
+        if forming_bar is _QUOTE_UNSET:
+            futures["forming_bar"] = self._io_pool.submit(
+                self.data.forming_bar, symbol, timeframe
+            )
+        if frame is _QUOTE_UNSET:
+            futures["candles"] = self._io_pool.submit(
+                self.data.candles, symbol, timeframe, 720, False
+            )
+        if "ticker" in futures:
+            ticker = self._future_or_none(futures["ticker"])
+        if "forming_bar" in futures:
+            forming_bar = self._future_or_none(futures["forming_bar"])
+        if "candles" in futures:
+            frame = self._future_or_none(futures["candles"])
         last_closed: list[float] | None = None
         tail_candles: list[list[float]] = []
         if frame is not None and not frame.empty:
@@ -1283,223 +1198,51 @@ class AppState:
             "source": self.data.source,
         }
 
-    def _ensure_quote_warmer(self) -> None:
-        with self._cache_lock:
-            thread = self._quote_warmer_thread
-            if thread is not None and thread.is_alive():
-                return
-            self._quote_warmer_stop.clear()
-            self._quote_warmer_thread = threading.Thread(
-                target=self._quote_warmer_loop, name="axiom-quote-warmer", daemon=True
-            )
-            self._quote_warmer_thread.start()
-
-    def _quote_warmer_loop(self) -> None:
-        """Keep quotes for recently requested markets fresh (~1.2s cadence).
-
-        Because the browser polls ``/api/quote`` every 1.5s, each watched market
-        is refreshed in the background continuously; ``/api/quote`` itself only
-        reads memory and never blocks on an exchange request.
-        """
-        while not self._quote_warmer_stop.is_set():
-            now = time.monotonic()
-            with self._cache_lock:
-                for stale_key, last_seen in list(self._quote_active.items()):
-                    if now - last_seen > 30.0:
-                        self._quote_active.pop(stale_key, None)
-                active = list(self._quote_active.keys())
-            if not active and now - self._last_quote_activity() > 120.0:
-                # No consumer polled for 2 minutes: exit to release the thread.
-                with self._cache_lock:
-                    if self._quote_warmer_thread is threading.current_thread():
-                        self._quote_warmer_thread = None
-                return
-            for symbol, timeframe in active:
-                if self._quote_warmer_stop.is_set():
-                    break
-                self._refresh_quote_async(symbol, timeframe)
-            self._quote_warmer_stop.wait(1.2)
-
-    def _last_quote_activity(self) -> float:
-        with self._cache_lock:
-            return max(self._quote_active.values(), default=0.0)
-
-    def _refresh_quote_async(self, symbol: str, timeframe: str) -> None:
-        key = (symbol, timeframe)
-        with self._cache_lock:
-            if key in self._quote_inflight:
-                return
-            self._quote_inflight.add(key)
-
-        def _work() -> None:
-            try:
-                value = self._compute_quote(symbol, timeframe)
-                with self._cache_lock:
-                    self._quote_cache[key] = (time.monotonic(), value)
-            except Exception:  # pragma: no cover
-                LOGGER.debug("background quote refresh failed", exc_info=True)
-            finally:
-                with self._cache_lock:
-                    self._quote_inflight.discard(key)
-
-        try:
-            self._quote_pool.submit(_work)
-        except RuntimeError:
-            with self._cache_lock:
-                self._quote_inflight.discard(key)
-
     def quote_snapshot(self, symbol: str, timeframe: str) -> dict[str, Any]:
-        """Lightweight real-time quote (no SMC engine, no microstructure cards).
+        """Lightweight real-time quote, computed fresh on every call.
 
-        A background warmer refreshes recently requested ``(symbol, timeframe)``
-        pairs every ~1.2s so warm calls return from memory in <5ms with a live
-        price; only the very first uncached call computes inline (parallel
-        ticker + forming bar + cached candle tail).
+        Ticker, forming bar and the last closed candles are fetched
+        concurrently (wall time ≈ the slowest exchange call, not the sum).
+        There is no response cache and no background warmer; ``stale`` is
+        always ``False`` and kept only for payload compatibility.
         """
-        key = (symbol, timeframe)
-        now = time.monotonic()
-        with self._cache_lock:
-            self._quote_active[key] = now
-            entry = self._quote_cache.get(key)
-        self._ensure_quote_warmer()
-        if entry is not None:
-            age = now - entry[0]
-            payload = dict(entry[1])
-            payload["stale"] = age > max(4.0, QUOTE_TTL_SECONDS * 2)
-            # If warmer has fallen behind (e.g. exchange latency), nudge it.
-            if age >= QUOTE_TTL_SECONDS:
-                self._refresh_quote_async(symbol, timeframe)
-            return payload
-
         payload = self._compute_quote(symbol, timeframe)
-        with self._cache_lock:
-            self._quote_cache[key] = (time.monotonic(), payload)
         payload["stale"] = False
         return payload
 
-    def invalidate_dashboard_cache(self, symbol: str | None = None) -> None:
-        """Force the next ``/api/dashboard`` call to rebuild SMC structure."""
-        with self._dashboard_lock:
-            if symbol is None:
-                self._dashboard_cache.clear()
-            else:
-                for key in [k for k in self._dashboard_cache if k[0] == symbol]:
-                    self._dashboard_cache.pop(key, None)
-
     def dashboard_snapshot(self, symbol: str, timeframe: str) -> dict[str, Any]:
-        """Full dashboard payload with 4s SMC result cache + non-blocking micro cards."""
-        key = (symbol, timeframe)
-        now = time.monotonic()
-        with self._dashboard_lock:
-            entry = self._dashboard_cache.get(key)
-        engine_cfg_hash = hashlib.md5(
-            repr(sorted(self.settings.strategy.model_dump().items())).encode("utf-8")
-        ).hexdigest()[:12]
+        """Full dashboard payload, computed fresh on every call.
 
-        cached_payload: dict[str, Any] | None = None
-        if entry is not None and entry[1].get("_engine_hash") == engine_cfg_hash:
-            age = now - entry[0]
-            # SMC structure is bar-driven (only closed bars move overlays):
-            # serve the cached structure immediately with fresh quote/forming bar
-            # and refresh SMC in background once it is older than 30s.
-            cached_payload = entry[1]["payload"]
-            if age >= 30.0:
-                self._refresh_dashboard_async(symbol, timeframe, engine_cfg_hash)
-        if cached_payload is None:
-            with self._dashboard_lock:
-                # Re-check inside the lock (another thread may have just built it).
-                entry = self._dashboard_cache.get(key)
-                if entry is not None and entry[1].get("_engine_hash") == engine_cfg_hash:
-                    cached_payload = entry[1]["payload"]
-            if cached_payload is None:
-                cached_payload = self._build_dashboard_structure(symbol, timeframe, engine_cfg_hash)
-
-        # Never mutate the cached object shared with other requests.
-        payload = copy.deepcopy(cached_payload)
-        # Reuse the quote warmer's cached ticker/forming bar (never blocks the
-        # request thread on a cold 2s micro-cache expiry); also kick a warmer
-        # refresh so the quote cache stays fresh.
-        quote = self.quote_snapshot(symbol, timeframe)
-        ticker = None
-        if float(quote.get("price") or 0.0) > 0:
-            ticker = {
-                "last": quote["price"],
-                "mark_price": quote.get("mark_price") or quote["price"],
-                "funding_rate": quote.get("funding_rate") or 0.0,
-                "change_percentage": quote.get("change_pct"),
-                "high_24h": quote.get("high_24h"),
-                "low_24h": quote.get("low_24h"),
-                "volume_24h": quote.get("volume_24h"),
-            }
-        forming_bar = quote.get("forming_bar")
-        stats = dict(payload.get("stats") or {})
-        if ticker and float(ticker.get("last", 0.0) or 0.0) > 0:
-            live_price = float(ticker["last"])
-            stats["price"] = live_price
-            stats["mark_price"] = float(ticker.get("mark_price", live_price) or live_price)
-            stats["funding_rate"] = float(ticker.get("funding_rate", 0.0) or 0.0)
-            if ticker.get("change_percentage") is not None:
-                stats["change_pct"] = float(ticker["change_percentage"])
-            if float(ticker.get("high_24h", 0.0) or 0.0) > 0:
-                stats["high_24h"] = float(ticker["high_24h"])
-            if float(ticker.get("low_24h", 0.0) or 0.0) > 0:
-                stats["low_24h"] = float(ticker["low_24h"])
-            if float(ticker.get("volume_24h", 0.0) or 0.0) > 0:
-                stats["volume_24h"] = float(ticker["volume_24h"])
-            stats["live_price_source"] = "exchange_ticker"
-        stats["forming_bar"] = forming_bar
-        payload["stats"] = stats
-        payload["live_candle"] = forming_bar
-        closed_records = [list(row) for row in (payload.get("closed_candles") or payload["candles"])]
-        # Strip any previously merged forming bar beyond closed_candles.
-        payload["candles"] = merge_forming_bar(closed_records, forming_bar)
-        payload["source"] = self.data.source
-        payload["generated_at"] = ms_to_iso(utc_now_ms())
-
-        micro = self.micro_cards_snapshot(symbol, timeframe)
-        payload["orderbook"] = micro.get("orderbook")
-        payload["gex"] = micro.get("gex")
-        payload["footprint"] = micro.get("footprint")
-        payload["derivatives"] = micro.get("derivatives")
-        micro_sources = {
-            key_name: (card or {}).get("micro_source")
-            for key_name, card in micro.items()
-            if isinstance(card, dict)
-        }
-        payload["micro_source"] = micro_sources.get("orderbook") or "gate"
-        payload["micro_sources"] = micro_sources
-        return payload
-
-    def _build_dashboard_structure(
-        self, symbol: str, timeframe: str, engine_cfg_hash: str
-    ) -> dict[str, Any]:
+        Closed candles (``force=True``), live ticker, forming bar and the four
+        microstructure cards are submitted concurrently on the shared I/O
+        pool: the SMC engine runs on the closed-bar frame as soon as candles
+        land while the micro cards finish in parallel, so wall time is
+        max(exchange calls) + engine/serialisation instead of their sum.
+        """
         from ..data.models import candles_to_records
 
-        # Reuse cached candles when fresh; otherwise force a refresh so a new
-        # closed bar lands promptly, then merge forming bar via serializer.
+        micro_futures = self._submit_micro_cards(symbol, timeframe)
+        f_candles = self._io_pool.submit(
+            self.data.candles, symbol, timeframe, 720, True
+        )
+        f_ticker = self._io_pool.submit(self.data.ticker, symbol)
+        f_forming = self._io_pool.submit(self.data.forming_bar, symbol, timeframe)
+
         frame = None
         last_exc: Exception | None = None
         try:
-            frame = self.data.candles(symbol, timeframe, limit=720, force=False)
+            frame = f_candles.result()
         except Exception as exc:  # noqa: BLE001 - provider failure handled below
             last_exc = exc
         if frame is None or frame.empty:
-            try:
-                frame = self.data.candles(symbol, timeframe, limit=720, force=True)
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-        if frame is None or frame.empty:
-            raise MarketDataUnavailableError(str(last_exc) or "行情数据不可用，且未启用合成数据回退。")
+            raise MarketDataUnavailableError(
+                str(last_exc) or "行情数据不可用，且未启用合成数据回退。"
+            )
+        ticker = self._future_or_none(f_ticker)
+        forming_bar = self._future_or_none(f_forming)
 
-        forming_bar = None
-        try:
-            forming_bar = self.data.forming_bar(symbol, timeframe)
-        except Exception:  # noqa: BLE001
-            forming_bar = None
-
-        # Run SMC on closed bars only (signals/overlays must not depend on an
-        # unclosed bar); ``dashboard_payload`` merges the forming bar into the
-        # returned ``candles`` for chart display only.
+        # SMC runs on closed bars only (signals/overlays must not depend on an
+        # unclosed bar); the forming bar is merged into chart candles below.
         engine = SMCEngine(self.settings.strategy)
         analysis = engine.run(frame, symbol, timeframe)
         payload = dashboard_payload(
@@ -1515,35 +1258,61 @@ class AppState:
         payload["closed_candles"] = candles_to_records(frame)
         payload["stats"]["forming_bar"] = forming_bar
         payload["live_candle"] = forming_bar
-        with self._dashboard_lock:
-            self._dashboard_cache[(symbol, timeframe)] = (
-                time.monotonic(),
-                {"_engine_hash": engine_cfg_hash, "payload": payload},
-            )
+
+        # Same live-stat merge as before, derived from the already fetched
+        # ticker / forming bar / closed frame (no extra exchange requests).
+        quote = self._compute_quote(
+            symbol, timeframe, ticker=ticker, forming_bar=forming_bar, frame=frame
+        )
+        live_ticker = None
+        if float(quote.get("price") or 0.0) > 0:
+            live_ticker = {
+                "last": quote["price"],
+                "mark_price": quote.get("mark_price") or quote["price"],
+                "funding_rate": quote.get("funding_rate") or 0.0,
+                "change_percentage": quote.get("change_pct"),
+                "high_24h": quote.get("high_24h"),
+                "low_24h": quote.get("low_24h"),
+                "volume_24h": quote.get("volume_24h"),
+            }
+        stats = dict(payload.get("stats") or {})
+        if live_ticker and float(live_ticker.get("last", 0.0) or 0.0) > 0:
+            live_price = float(live_ticker["last"])
+            stats["price"] = live_price
+            stats["mark_price"] = float(live_ticker.get("mark_price", live_price) or live_price)
+            stats["funding_rate"] = float(live_ticker.get("funding_rate", 0.0) or 0.0)
+            if live_ticker.get("change_percentage") is not None:
+                stats["change_pct"] = float(live_ticker["change_percentage"])
+            if float(live_ticker.get("high_24h", 0.0) or 0.0) > 0:
+                stats["high_24h"] = float(live_ticker["high_24h"])
+            if float(live_ticker.get("low_24h", 0.0) or 0.0) > 0:
+                stats["low_24h"] = float(live_ticker["low_24h"])
+            if float(live_ticker.get("volume_24h", 0.0) or 0.0) > 0:
+                stats["volume_24h"] = float(live_ticker["volume_24h"])
+            stats["live_price_source"] = "exchange_ticker"
+        stats["forming_bar"] = forming_bar
+        payload["stats"] = stats
+        payload["live_candle"] = forming_bar
+        closed_records = [
+            list(row) for row in (payload.get("closed_candles") or payload["candles"])
+        ]
+        payload["candles"] = merge_forming_bar(closed_records, forming_bar)
+        payload["source"] = self.data.source
+        payload["generated_at"] = ms_to_iso(utc_now_ms())
+
+        micro = self._collect_micro_cards(micro_futures)
+        payload["orderbook"] = micro.get("orderbook")
+        payload["gex"] = micro.get("gex")
+        payload["footprint"] = micro.get("footprint")
+        payload["derivatives"] = micro.get("derivatives")
+        micro_sources = {
+            key_name: (card or {}).get("micro_source")
+            for key_name, card in micro.items()
+            if isinstance(card, dict)
+        }
+        payload["micro_source"] = micro_sources.get("orderbook") or "gate"
+        payload["micro_sources"] = micro_sources
         return payload
-
-    def _refresh_dashboard_async(self, symbol: str, timeframe: str, engine_cfg_hash: str) -> None:
-        key = (symbol, timeframe)
-        with self._dashboard_lock:
-            if key in self._dashboard_inflight:
-                return
-            self._dashboard_inflight.add(key)
-
-        def _work() -> None:
-            try:
-                self.data.candles(symbol, timeframe, limit=720, force=True)
-                self._build_dashboard_structure(symbol, timeframe, engine_cfg_hash)
-            except Exception:  # pragma: no cover
-                LOGGER.debug("background dashboard refresh failed", exc_info=True)
-            finally:
-                with self._dashboard_lock:
-                    self._dashboard_inflight.discard(key)
-
-        try:
-            self._quote_pool.submit(_work)
-        except RuntimeError:
-            with self._dashboard_lock:
-                self._dashboard_inflight.discard(key)
 
     # ------------------------------------------------------------- okx private
     def okx_orders_pending_snapshot(self, inst_type: str = "SWAP") -> dict[str, Any]:
@@ -1626,10 +1395,9 @@ class AppState:
                 pairs.append(default_pair)
             for sym, tf in pairs:
                 try:
-                    self.data.candles(sym, tf, 720)
-                    self.data.ticker(sym)
-                    self.data.forming_bar(sym, tf)
-                    self.quote_snapshot(sym, tf)
+                    # One full fresh dashboard pass warms the data layer's
+                    # short request caches (ticker / forming bar / candles) and
+                    # the process caches without duplicating any request.
                     self.dashboard_snapshot(sym, tf)
                 except Exception:  # pragma: no cover - warmup is best effort
                     continue
@@ -1773,26 +1541,17 @@ class AppState:
         except Exception:  # pragma: no cover
             pass
         try:
+            close_provider = getattr(self.data.provider, "close", None)
+            if close_provider is not None:
+                close_provider()
+        except Exception:  # pragma: no cover
+            pass
+        try:
             self.okx.close()
         except Exception:  # pragma: no cover
             pass
         try:
-            self._quote_warmer_stop.set()
-            warmer = self._quote_warmer_thread
-            if warmer is not None and warmer.is_alive():
-                warmer.join(timeout=1.5)
-        except Exception:  # pragma: no cover
-            pass
-        try:
-            self._micro_pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:  # pragma: no cover
-            pass
-        try:
-            self._quote_pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:  # pragma: no cover
-            pass
-        try:
-            self._quote_fetch_pool.shutdown(wait=False, cancel_futures=True)
+            self._io_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:  # pragma: no cover
             pass
         try:

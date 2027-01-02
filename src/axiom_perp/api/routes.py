@@ -56,8 +56,10 @@ def quote(
 ) -> dict[str, Any]:
     """Lightweight real-time quote (ticker + forming bar + 2-bar tail, no SMC/micro).
 
-    Poll this every ~1.5s for a live header price and the forming candle on the
-    chart; poll ``/api/dashboard`` every ~6s for SMC overlays.
+    Computed fresh on every call: ticker, forming bar and candle tail are
+    fetched concurrently (no response cache, no background warmer).  Poll this
+    every ~1.5s for a live header price and the forming candle on the chart;
+    poll ``/api/dashboard`` every ~6s for SMC overlays.
     """
     runtime = _state(request)
     symbol = symbol or runtime.settings.trading.default_symbol
@@ -75,10 +77,11 @@ def dashboard(
 ) -> dict[str, Any]:
     """Market workbench payload: candles, SMC overlays and the latest signals.
 
-    SMC structure is cached (4s TTL for fresh results, background refresh for
-    older closed-bar analyses) and refreshed with the live quote on every call;
-    microstructure cards come from a TTL cache + background prefetch pool so a
-    slow Gate / OKX / CoinGlass snapshot never stalls the response.
+    Computed fresh on every call: closed candles (force refresh), live ticker,
+    forming bar and the four microstructure cards are fetched concurrently on
+    the shared I/O pool; the SMC engine then runs on the closed-bar frame.
+    There is no response cache, TTL or background prefetch — wall time is the
+    slowest exchange call plus the engine run.
     """
     runtime = _state(request)
     symbol = symbol or runtime.settings.trading.default_symbol
